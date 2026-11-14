@@ -1,4 +1,5 @@
 const { v4: uuidv4 } = require('uuid');
+const bcrypt = require('bcryptjs');
 const pool = require('../config/db');
 const emailService = require('../services/email.service');
 
@@ -26,7 +27,8 @@ async function createTransfer(req, res) {
       type,           // Transaction Type ('DT', 'LT', 'IT')
       amt,            // Transfer Amount
       comment,        // Transaction Narration / Memo
-      saveBeneficiary // Boolean: whether to save beneficiary
+      saveBeneficiary, // Boolean: whether to save beneficiary
+      pin             // Transfer Security PIN
     } = req.body;
 
     // Validate Input
@@ -35,6 +37,37 @@ async function createTransfer(req, res) {
         success: false,
         status: 'VALIDATION_ERROR',
         message: "One (1) or more receiver's fields not completed. Please fill all required fields."
+      });
+    }
+
+    if (!pin) {
+      return res.status(400).json({
+        success: false,
+        status: 'PIN_REQUIRED',
+        message: 'Account Transfer PIN is required to authorize transaction.'
+      });
+    }
+
+    // Verify user Transfer PIN
+    const [userRows] = await pool.execute(
+      `SELECT pin_hash FROM users WHERE id = ? LIMIT 1`,
+      [userId]
+    );
+
+    if (!userRows || userRows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        status: 'USER_NOT_FOUND',
+        message: 'User account not found.'
+      });
+    }
+
+    const isPinValid = await bcrypt.compare(pin.toString().trim(), userRows[0].pin_hash);
+    if (!isPinValid) {
+      return res.status(401).json({
+        success: false,
+        status: 'INVALID_PIN',
+        message: 'Invalid Transfer PIN entered. Please verify your transaction PIN and try again.'
       });
     }
 
@@ -279,13 +312,44 @@ async function createInternalTransfer(req, res) {
   try {
     const senderAccountId = req.user.account.id;
     const senderUserId = req.user.id;
-    const { recipientIdentifier, amount, narration } = req.body;
+    const { recipientIdentifier, amount, narration, pin } = req.body;
 
     if (!recipientIdentifier || !amount) {
       return res.status(400).json({
         success: false,
         status: 'VALIDATION_ERROR',
         message: 'Recipient identifier (email or account number) and amount are required.'
+      });
+    }
+
+    if (!pin) {
+      return res.status(400).json({
+        success: false,
+        status: 'PIN_REQUIRED',
+        message: 'Account Transfer PIN is required to authorize transaction.'
+      });
+    }
+
+    // Verify user Transfer PIN
+    const [userRows] = await pool.execute(
+      `SELECT pin_hash FROM users WHERE id = ? LIMIT 1`,
+      [senderUserId]
+    );
+
+    if (!userRows || userRows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        status: 'USER_NOT_FOUND',
+        message: 'User account not found.'
+      });
+    }
+
+    const isPinValid = await bcrypt.compare(pin.toString().trim(), userRows[0].pin_hash);
+    if (!isPinValid) {
+      return res.status(401).json({
+        success: false,
+        status: 'INVALID_PIN',
+        message: 'Invalid Transfer PIN entered. Please verify your transaction PIN and try again.'
       });
     }
 
@@ -428,7 +492,59 @@ async function createInternalTransfer(req, res) {
   }
 }
 
+// Standalone PIN verification before proceeding to multi-stage clearance
+async function verifyTransferPin(req, res) {
+  try {
+    const { pin } = req.body;
+    const userId = req.user.id;
+
+    if (!pin) {
+      return res.status(400).json({
+        success: false,
+        status: 'PIN_REQUIRED',
+        message: 'Account Transfer PIN is required.'
+      });
+    }
+
+    const [users] = await pool.execute(
+      `SELECT pin_hash FROM users WHERE id = ? LIMIT 1`,
+      [userId]
+    );
+
+    if (!users || users.length === 0) {
+      return res.status(404).json({
+        success: false,
+        status: 'USER_NOT_FOUND',
+        message: 'User account not found.'
+      });
+    }
+
+    const isPinValid = await bcrypt.compare(pin.toString().trim(), users[0].pin_hash);
+    if (!isPinValid) {
+      return res.status(401).json({
+        success: false,
+        status: 'INVALID_PIN',
+        message: 'Incorrect Transfer PIN. Please verify your transaction PIN and try again.'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      status: 'PIN_VERIFIED',
+      message: 'Transfer PIN verified successfully.'
+    });
+  } catch (err) {
+    console.error('Error in verifyTransferPin:', err);
+    return res.status(500).json({
+      success: false,
+      status: 'SERVER_ERROR',
+      message: 'Failed to verify Transfer PIN.'
+    });
+  }
+}
+
 module.exports = {
   createTransfer,
-  createInternalTransfer
+  createInternalTransfer,
+  verifyTransferPin
 };

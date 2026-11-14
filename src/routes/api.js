@@ -53,6 +53,7 @@ router.get('/accounts/statement/pdf', verifyAuth, statementPdfController.downloa
 // -----------------------------------------------------------------------------
 router.post('/transfers', verifyAuth, requireActiveAccount, transferController.createTransfer);
 router.post('/transfers/internal', verifyAuth, requireActiveAccount, transferController.createInternalTransfer);
+router.post('/transfers/verify-pin', verifyAuth, transferController.verifyTransferPin);
 
 // -----------------------------------------------------------------------------
 // 4. DEPOSIT SIMULATOR ROUTES (PROTECTED - CUSTOMER TO ADMIN QUEUE)
