@@ -8,6 +8,7 @@
     "dev": "nodemon src/server.js",
     "migrate": "node database/migrate.js",
     "migrate:features": "node database/migrate_features.js",
+    "import:defaultdb": "node database/import_defaultdb.js",
     "test:integration": "node test/api_integration_test.js"
   },
   "dependencies": {
