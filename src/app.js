@@ -8,6 +8,7 @@ const apiRoutes = require('./routes/api');
 const { errorHandler, notFoundHandler } = require('./middleware/error.middleware');
 
 const app = express();
+app.set('trust proxy', 1);
 
 // Basic Security Headers
 app.use((req, res, next) => {
@@ -17,24 +18,54 @@ app.use((req, res, next) => {
   next();
 });
 
-// Middleware Stack — respect CORS_ORIGIN in production, allow localhost ports in development
-const allowedOrigins = (process.env.CORS_ORIGIN || '')
+// Middleware Stack — allow configured CORS_ORIGIN(s), trusted production domains, and local dev ports
+const DEFAULT_TRUSTED_ORIGINS = [
+  'https://obsidiantrustbancorp.com',
+  'https://www.obsidiantrustbancorp.com',
+  'https://otbplcfin.com',
+  'https://www.otbplcfin.com'
+];
+
+const configuredOrigins = (process.env.CORS_ORIGIN || '')
   .split(',')
-  .map(o => o.trim())
+  .map(o => o.trim().replace(/\/$/, ''))
   .filter(Boolean);
 
-app.use(cors({
-  origin: (origin, callback) => {
-    if (!origin) return callback(null, true); // non-browser / same-origin / proxy
-    if (allowedOrigins.includes(origin)) return callback(null, true);
-    if (process.env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
-      return callback(null, true);
-    }
-    return callback(new Error('CORS origin not allowed'));
-  },
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-PreAuth-Token']
-}));
+const allowAllOrigins = configuredOrigins.includes('*');
+const allowedOrigins = new Set([...DEFAULT_TRUSTED_ORIGINS, ...configuredOrigins]);
+
+app.use((req, res, next) => {
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || allowAllOrigins) return callback(null, true);
+      const normalized = origin.replace(/\/$/, '');
+      if (allowedOrigins.has(normalized)) return callback(null, true);
+
+      // Allow same-origin requests forwarded through reverse proxies (Netlify, Vercel, Cloudflare)
+      const forwardedHost = (req.headers['x-forwarded-host'] || '').toString().split(',')[0].trim();
+      if (forwardedHost) {
+        try {
+          if (new URL(normalized).host === forwardedHost) return callback(null, true);
+        } catch {}
+      }
+
+      // Allow localhost / 127.0.0.1 in non-production environments
+      if (process.env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)) {
+        return callback(null, true);
+      }
+
+      // Allow Netlify / Vercel preview deployments for this app
+      if (/^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(netlify\.app|vercel\.app)$/i.test(normalized)) {
+        return callback(null, true);
+      }
+
+      // Decline CORS gracefully without triggering a 500 Internal Server Error
+      return callback(null, false);
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-PreAuth-Token']
+  })(req, res, next);
+});
 
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));

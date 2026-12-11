@@ -16,8 +16,11 @@ function getJwtSecret() {
 
 function getPreAuthSecret() {
   if (process.env.JWT_PREAUTH_SECRET) return process.env.JWT_PREAUTH_SECRET;
+  if (process.env.JWT_SECRET) {
+    return crypto.createHmac('sha256', process.env.JWT_SECRET).update('otb-preauth-token-v1').digest('hex');
+  }
   if (process.env.NODE_ENV === 'production') {
-    throw new Error('JWT_PREAUTH_SECRET environment variable must be configured in production.');
+    throw new Error('JWT_SECRET or JWT_PREAUTH_SECRET environment variable must be configured in production.');
   }
   return EPHEMERAL_PREAUTH_SECRET;
 }
