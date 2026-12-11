@@ -3,10 +3,25 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../config/db');
 const emailService = require('../services/email.service');
+const { getJwtSecret } = require('../middleware/auth.middleware');
+const { generateRef, roundMoney, syncPrimaryWallet } = require('../utils/ledger.util');
+
+const VALID_TXN_CHANNELS = new Set([
+  'DOMESTIC_TRANSFER',
+  'LOCAL_TRANSFER',
+  'INTERNATIONAL_WIRE',
+  'DEPOSIT',
+  'LOAN_DISBURSEMENT',
+  'FEE',
+  'WALLET_EXCHANGE'
+]);
+const VALID_TXN_STATUSES = new Set(['COMPLETED', 'PENDING', 'PENDING_APPROVAL', 'FAILED', 'REVERSED', 'REJECTED']);
 
 function calculateAmortization(principal, annualRate, months) {
   const monthlyRate = annualRate / 100 / 12;
-  const monthlyInstallment = (principal * monthlyRate) / (1 - Math.pow(1 + monthlyRate, -months));
+  const monthlyInstallment = monthlyRate === 0
+    ? principal / months
+    : (principal * monthlyRate) / (1 - Math.pow(1 + monthlyRate, -months));
   let balance = principal;
   const schedule = [];
 
@@ -91,7 +106,8 @@ async function approveDeposit(req, res) {
     await conn.beginTransaction();
 
     const [deposits] = await conn.execute(
-      `SELECT d.*, a.id AS account_id, a.currency, a.available_balance, a.ledger_balance, u.id AS user_id
+      `SELECT d.*, d.currency AS deposit_currency, a.id AS account_id, a.currency AS account_currency,
+              a.available_balance, a.ledger_balance, u.id AS user_id
        FROM deposits d
        JOIN accounts a ON a.id = d.account_id
        JOIN users u ON u.id = a.user_id
@@ -110,22 +126,53 @@ async function approveDeposit(req, res) {
       return res.status(400).json({ success: false, message: `Deposit is already in ${dep.status} state.` });
     }
 
-    const depositAmount = parseFloat(dep.amount);
+    const rawDepositAmount = roundMoney(parseFloat(dep.amount));
+    const depCurrency = dep.deposit_currency || dep.account_currency || 'USD';
+    const accCurrency = dep.account_currency || 'USD';
 
-    // Atomically credit user's account
+    // Convert deposit currency to account currency via exchange_rates when they differ (prevents 1:1 cross-currency exploit)
+    let creditAmount = rawDepositAmount;
+    if (depCurrency !== accCurrency) {
+      const [rateRows] = await conn.execute(
+        `SELECT rate FROM exchange_rates WHERE from_currency = ? AND to_currency = ? LIMIT 1`,
+        [depCurrency, accCurrency]
+      );
+      if (rateRows.length > 0 && parseFloat(rateRows[0].rate) > 0) {
+        creditAmount = roundMoney(rawDepositAmount * parseFloat(rateRows[0].rate));
+      } else {
+        const [revRows] = await conn.execute(
+          `SELECT rate FROM exchange_rates WHERE from_currency = ? AND to_currency = ? LIMIT 1`,
+          [accCurrency, depCurrency]
+        );
+        if (revRows.length > 0 && parseFloat(revRows[0].rate) > 0) {
+          creditAmount = roundMoney(rawDepositAmount / parseFloat(revRows[0].rate));
+        } else {
+          await conn.rollback();
+          return res.status(400).json({
+            success: false,
+            message: `Cannot approve ${depCurrency} deposit into ${accCurrency} account: no exchange rate configured.`
+          });
+        }
+      }
+    }
+
+    const depositAmount = creditAmount;
+
+    // Atomically credit user's account and sync primary wallet
     await conn.execute(
-      `UPDATE accounts 
-       SET available_balance = available_balance + ?, 
-           ledger_balance = ledger_balance + ? 
+      `UPDATE accounts
+       SET available_balance = available_balance + ?,
+           ledger_balance = ledger_balance + ?
        WHERE id = ?`,
       [depositAmount, depositAmount, dep.account_id]
     );
+    await syncPrimaryWallet(conn, dep.account_id);
 
     // Post CREDIT transaction to ledger
     await conn.execute(
       `INSERT INTO transactions (
-        id, account_id, reference_number, transaction_type, channel, 
-        amount, fee, currency, counterparty_name, counterparty_bank, 
+        id, account_id, reference_number, transaction_type, channel,
+        amount, fee, currency, counterparty_name, counterparty_bank,
         counterparty_account, narration, status, post_date
       ) VALUES (?, ?, ?, 'CREDIT', 'DEPOSIT', ?, 0.0000, ?, ?, ?, ?, ?, 'COMPLETED', NOW())`,
       [
@@ -133,11 +180,11 @@ async function approveDeposit(req, res) {
         dep.account_id,
         dep.reference_number,
         depositAmount,
-        dep.currency,
+        accCurrency,
         dep.payer_name || 'Treasury Direct Clearing',
         dep.payer_bank || 'Obsidian Trust Bancorp Inward Gateway',
         dep.check_number || 'TR-CLEAR-01',
-        `Approved ${dep.method.replace('_', ' ')} deposit. ${adminRemarks || ''}`.trim()
+        `Approved ${dep.method.replace('_', ' ')} deposit${depCurrency !== accCurrency ? ` (${rawDepositAmount.toFixed(2)} ${depCurrency} -> ${depositAmount.toFixed(2)} ${accCurrency})` : ''}. ${adminRemarks || ''}`.trim()
       ]
     );
 
@@ -297,14 +344,15 @@ async function approveLoan(req, res) {
     // Compute dynamic amortization schedule
     const amort = calculateAmortization(principal, apr, termMonths);
 
-    // Auto-disburse principal to customer's account balance
+    // Auto-disburse principal to customer's account balance & sync primary wallet
     await conn.execute(
-      `UPDATE accounts 
-       SET available_balance = available_balance + ?, 
-           ledger_balance = ledger_balance + ? 
+      `UPDATE accounts
+       SET available_balance = available_balance + ?,
+           ledger_balance = ledger_balance + ?
        WHERE id = ?`,
       [principal, principal, loan.account_id]
     );
+    await syncPrimaryWallet(conn, loan.account_id);
 
     // Post CREDIT transaction to ledger
     await conn.execute(
@@ -343,6 +391,12 @@ async function approveLoan(req, res) {
         adminRemarks || 'Credit facility approved and principal disbursed to commercial account.',
         id
       ]
+    );
+
+    await conn.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+       VALUES (?, ?, 'LOAN_APPROVED', ?, ?, ?)`,
+      [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ loanId: id, principal, accountId: loan.account_id })]
     );
 
     await conn.commit();
@@ -428,13 +482,32 @@ async function listUsers(req, res) {
 async function toggleUserStatus(req, res) {
   try {
     const { id } = req.params;
-    const { status } = req.body; // 'ACTIVE', 'INACTIVE', 'SUSPENDED'
+    const { status } = req.body || {}; // 'ACTIVE', 'INACTIVE', 'SUSPENDED'
 
     if (!['ACTIVE', 'INACTIVE', 'SUSPENDED'].includes(status)) {
       return res.status(400).json({ success: false, message: 'Invalid status value.' });
     }
 
+    if (id === req.user.id && status !== 'ACTIVE') {
+      return res.status(400).json({ success: false, message: 'Administrators cannot suspend or deactivate their own account.' });
+    }
+
+    const [targetRows] = await pool.execute(`SELECT id, role FROM users WHERE id = ? LIMIT 1`, [id]);
+    if (targetRows.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+    if (targetRows[0].role === 'ADMIN' && status !== 'ACTIVE') {
+      return res.status(403).json({ success: false, message: 'Administrative accounts cannot be deactivated via this endpoint.' });
+    }
+
     await pool.execute(`UPDATE users SET status = ? WHERE id = ?`, [status, id]);
+
+    await pool.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+       VALUES (?, ?, 'USER_STATUS_CHANGED', ?, ?, ?)`,
+      [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ targetUserId: id, status })]
+    );
+
     return res.status(200).json({ success: true, message: `User status changed to ${status}.` });
   } catch (err) {
     console.error('Error in admin.toggleUserStatus:', err);
@@ -446,88 +519,119 @@ async function adjustBalance(req, res) {
   const conn = await pool.getConnection();
   try {
     const { id } = req.params; // userId
-    const { accountId, type, amount, narration, balanceType = 'MAIN' } = req.body; // balanceType: 'MAIN' | 'SAVINGS' | 'BONUS' | 'EARNINGS'
+    const { accountId, type, action, amount, narration, reason, balanceType = 'MAIN' } = req.body || {};
+    const opType = String(type || action || '').trim().toUpperCase();
+    const targetBucket = String(balanceType || 'MAIN').trim().toUpperCase();
 
-    const adjustAmount = parseFloat(amount);
+    if (!['CREDIT', 'DEBIT'].includes(opType)) {
+      return res.status(400).json({ success: false, message: 'Adjustment type must be CREDIT or DEBIT.' });
+    }
+
+    const adjustAmount = roundMoney(parseFloat(amount));
     if (isNaN(adjustAmount) || adjustAmount <= 0) {
       return res.status(400).json({ success: false, message: 'Amount must be positive.' });
     }
 
     await conn.beginTransaction();
 
-    const [accounts] = await conn.execute(
-      `SELECT id, available_balance, ledger_balance, savings_balance, bonus_balance, investment_earnings, currency 
-       FROM accounts WHERE id = ? FOR UPDATE`,
-      [accountId]
-    );
+    const [accounts] = accountId
+      ? await conn.execute(
+          `SELECT id, user_id, available_balance, ledger_balance, savings_balance, bonus_balance, investment_earnings, currency
+           FROM accounts WHERE id = ? AND user_id = ? FOR UPDATE`,
+          [accountId, id]
+        )
+      : await conn.execute(
+          `SELECT id, user_id, available_balance, ledger_balance, savings_balance, bonus_balance, investment_earnings, currency
+           FROM accounts WHERE user_id = ? LIMIT 1 FOR UPDATE`,
+          [id]
+        );
 
     if (accounts.length === 0) {
       await conn.rollback();
-      return res.status(404).json({ success: false, message: 'Account not found.' });
+      return res.status(404).json({ success: false, message: 'Account not found for this user.' });
     }
 
     const acc = accounts[0];
+    const resolvedAccountId = acc.id;
 
-    if (balanceType === 'SAVINGS') {
-      let cur = parseFloat(acc.savings_balance || 0);
-      cur = type === 'CREDIT' ? cur + adjustAmount : Math.max(0, cur - adjustAmount);
-      await conn.execute(`UPDATE accounts SET savings_balance = ? WHERE id = ?`, [cur, accountId]);
-    } else if (balanceType === 'BONUS') {
-      let cur = parseFloat(acc.bonus_balance || 0);
-      cur = type === 'CREDIT' ? cur + adjustAmount : Math.max(0, cur - adjustAmount);
-      await conn.execute(`UPDATE accounts SET bonus_balance = ? WHERE id = ?`, [cur, accountId]);
-    } else if (balanceType === 'EARNINGS') {
-      let cur = parseFloat(acc.investment_earnings || 0);
-      cur = type === 'CREDIT' ? cur + adjustAmount : Math.max(0, cur - adjustAmount);
-      await conn.execute(`UPDATE accounts SET investment_earnings = ? WHERE id = ?`, [cur, accountId]);
+    if (targetBucket === 'SAVINGS') {
+      const cur = parseFloat(acc.savings_balance || 0);
+      if (opType === 'DEBIT' && cur < adjustAmount) {
+        await conn.rollback();
+        return res.status(400).json({ success: false, message: 'Insufficient savings balance for debit adjustment.' });
+      }
+      const next = roundMoney(opType === 'CREDIT' ? cur + adjustAmount : cur - adjustAmount);
+      await conn.execute(`UPDATE accounts SET savings_balance = ? WHERE id = ?`, [next, resolvedAccountId]);
+    } else if (targetBucket === 'BONUS') {
+      const cur = parseFloat(acc.bonus_balance || 0);
+      if (opType === 'DEBIT' && cur < adjustAmount) {
+        await conn.rollback();
+        return res.status(400).json({ success: false, message: 'Insufficient bonus balance for debit adjustment.' });
+      }
+      const next = roundMoney(opType === 'CREDIT' ? cur + adjustAmount : cur - adjustAmount);
+      await conn.execute(`UPDATE accounts SET bonus_balance = ? WHERE id = ?`, [next, resolvedAccountId]);
+    } else if (targetBucket === 'EARNINGS') {
+      const cur = parseFloat(acc.investment_earnings || 0);
+      if (opType === 'DEBIT' && cur < adjustAmount) {
+        await conn.rollback();
+        return res.status(400).json({ success: false, message: 'Insufficient investment earnings for debit adjustment.' });
+      }
+      const next = roundMoney(opType === 'CREDIT' ? cur + adjustAmount : cur - adjustAmount);
+      await conn.execute(`UPDATE accounts SET investment_earnings = ? WHERE id = ?`, [next, resolvedAccountId]);
     } else {
-      // Default: MAIN available & ledger balance
       let newAvail = parseFloat(acc.available_balance);
       let newLedger = parseFloat(acc.ledger_balance);
 
-      if (type === 'CREDIT') {
-        newAvail += adjustAmount;
-        newLedger += adjustAmount;
+      if (opType === 'CREDIT') {
+        newAvail = roundMoney(newAvail + adjustAmount);
+        newLedger = roundMoney(newLedger + adjustAmount);
       } else {
         if (newAvail < adjustAmount) {
           await conn.rollback();
           return res.status(400).json({ success: false, message: 'Insufficient funds for debit adjustment.' });
         }
-        newAvail -= adjustAmount;
-        newLedger -= adjustAmount;
+        newAvail = roundMoney(newAvail - adjustAmount);
+        newLedger = roundMoney(newLedger - adjustAmount);
       }
 
       await conn.execute(
         `UPDATE accounts SET available_balance = ?, ledger_balance = ? WHERE id = ?`,
-        [newAvail, newLedger, accountId]
+        [newAvail, newLedger, resolvedAccountId]
       );
+      await syncPrimaryWallet(conn, resolvedAccountId);
     }
 
-    // Post Transaction to Audit Ledger
+    const adjRef = generateRef('ADJ');
     await conn.execute(
       `INSERT INTO transactions (
-        id, account_id, reference_number, transaction_type, channel, 
-        amount, fee, currency, counterparty_name, counterparty_bank, 
+        id, account_id, reference_number, transaction_type, channel,
+        amount, fee, currency, counterparty_name, counterparty_bank,
         counterparty_account, narration, status, post_date
       ) VALUES (?, ?, ?, ?, 'DEPOSIT', ?, 0.0000, ?, 'Administrative Treasury Adjustment', 'Obsidian Trust Bancorp Operations Desk', 'ADJUST-00', ?, 'COMPLETED', NOW())`,
       [
         uuidv4(),
-        accountId,
-        `ADJ-${Date.now().toString().slice(-8)}`,
-        type,
+        resolvedAccountId,
+        adjRef,
+        opType,
         adjustAmount,
         acc.currency,
-        narration || `Manual Admin ${type} Posting (${balanceType} Balance)`
+        narration || reason || `Manual Admin ${opType} Posting (${targetBucket} Balance)`
       ]
+    );
+
+    await conn.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+       VALUES (?, ?, 'ADMIN_BALANCE_ADJUSTED', ?, ?, ?)`,
+      [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ targetUserId: id, accountId: resolvedAccountId, opType, amount: adjustAmount, targetBucket, adjRef })]
     );
 
     await conn.commit();
     return res.status(200).json({
       success: true,
-      message: `Account ${balanceType} balance successfully ${type === 'CREDIT' ? 'credited' : 'debited'} by $${adjustAmount.toFixed(2)}.`
+      message: `Account ${targetBucket} balance successfully ${opType === 'CREDIT' ? 'credited' : 'debited'} by $${adjustAmount.toFixed(2)}.`
     });
   } catch (err) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     console.error('Error in admin.adjustBalance:', err);
     return res.status(500).json({ success: false, message: 'Failed to adjust balance.' });
   } finally {
@@ -538,11 +642,19 @@ async function adjustBalance(req, res) {
 async function updateUserKyc(req, res) {
   try {
     const { id } = req.params;
-    const { kycStatus } = req.body;
+    const { kycStatus } = req.body || {};
     if (!['UNVERIFIED', 'PENDING', 'VERIFIED', 'REJECTED'].includes(kycStatus)) {
       return res.status(400).json({ success: false, message: 'Invalid KYC status.' });
     }
-    await pool.execute(`UPDATE users SET kyc_status = ? WHERE id = ?`, [kycStatus, id]);
+    const [result] = await pool.execute(`UPDATE users SET kyc_status = ? WHERE id = ?`, [kycStatus, id]);
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+    await pool.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+       VALUES (?, ?, 'USER_KYC_UPDATED', ?, ?, ?)`,
+      [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ targetUserId: id, kycStatus })]
+    );
     return res.status(200).json({ success: true, message: `User KYC status updated to ${kycStatus}.` });
   } catch (err) {
     console.error('Error in updateUserKyc:', err);
@@ -552,30 +664,38 @@ async function updateUserKyc(req, res) {
 
 async function updateClearanceCodes(req, res) {
   try {
-    const { id } = req.params; // userId
-    const { cotCode, taxCode, imfCode, cotRequired, taxRequired, imfRequired } = req.body;
-    await pool.execute(
-      `UPDATE accounts SET 
-         cot_code = COALESCE(?, cot_code), 
-         tax_code = COALESCE(?, tax_code), 
+    const { id } = req.params;
+    const { cotCode, taxCode, imfCode, cotRequired, taxRequired, imfRequired } = req.body || {};
+    const [result] = await pool.execute(
+      `UPDATE accounts SET
+         cot_code = COALESCE(?, cot_code),
+         tax_code = COALESCE(?, tax_code),
          imf_code = COALESCE(?, imf_code),
-         cot_required = ?,
-         tax_required = ?,
-         imf_required = ?
+         cot_required = COALESCE(?, cot_required),
+         tax_required = COALESCE(?, tax_required),
+         imf_required = COALESCE(?, imf_required)
        WHERE user_id = ?`,
       [
-        cotCode !== undefined && cotCode !== null ? cotCode.trim() : null,
-        taxCode !== undefined && taxCode !== null ? taxCode.trim() : null,
-        imfCode !== undefined && imfCode !== null ? imfCode.trim() : null,
-        cotRequired ? 1 : 0,
-        taxRequired ? 1 : 0,
-        imfRequired ? 1 : 0,
+        typeof cotCode === 'string' && cotCode.trim() ? cotCode.trim() : null,
+        typeof taxCode === 'string' && taxCode.trim() ? taxCode.trim() : null,
+        typeof imfCode === 'string' && imfCode.trim() ? imfCode.trim() : null,
+        cotRequired !== undefined ? (cotRequired ? 1 : 0) : null,
+        taxRequired !== undefined ? (taxRequired ? 1 : 0) : null,
+        imfRequired !== undefined ? (imfRequired ? 1 : 0) : null,
         id
       ]
     );
-    return res.status(200).json({ 
-      success: true, 
-      message: 'Clearance authorization codes and requirements updated successfully.' 
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, message: 'Customer account not found.' });
+    }
+    await pool.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+       VALUES (?, ?, 'CLEARANCE_CODES_UPDATED', ?, ?, ?)`,
+      [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ targetUserId: id, cotRequired, taxRequired, imfRequired })]
+    );
+    return res.status(200).json({
+      success: true,
+      message: 'Clearance authorization codes and requirements updated successfully.'
     });
   } catch (err) {
     console.error('Error in updateClearanceCodes:', err);
@@ -586,14 +706,24 @@ async function updateClearanceCodes(req, res) {
 async function resetUserPin(req, res) {
   try {
     const { id } = req.params;
-    const { newPin } = req.body;
+    const { newPin } = req.body || {};
+    const pinStr = newPin !== undefined && newPin !== null ? String(newPin).trim() : '';
 
-    if (!newPin || newPin.toString().length < 4) {
-      return res.status(400).json({ success: false, message: 'PIN must be at least 4 digits.' });
+    if (!/^\d{4,6}$/.test(pinStr)) {
+      return res.status(400).json({ success: false, message: 'PIN must be a 4 to 6 digit numeric code.' });
     }
 
-    const pinHash = await bcrypt.hash(newPin.toString().trim(), 10);
-    await pool.execute(`UPDATE users SET pin_hash = ? WHERE id = ?`, [pinHash, id]);
+    const pinHash = await bcrypt.hash(pinStr, 10);
+    const [result] = await pool.execute(`UPDATE users SET pin_hash = ? WHERE id = ?`, [pinHash, id]);
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    await pool.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+       VALUES (?, ?, 'USER_PIN_RESET', ?, ?, ?)`,
+      [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ targetUserId: id })]
+    );
 
     return res.status(200).json({ success: true, message: 'User transaction PIN has been reset successfully.' });
   } catch (err) {
@@ -622,15 +752,29 @@ async function impersonateUser(req, res) {
 
     const targetUser = users[0];
 
-    // Issue JWT with impersonation claim
+    if (targetUser.role === 'ADMIN') {
+      return res.status(403).json({ success: false, message: 'Impersonating other administrative accounts is prohibited.' });
+    }
+    if (targetUser.status === 'SUSPENDED') {
+      return res.status(403).json({ success: false, message: 'Cannot impersonate a suspended account.' });
+    }
+
     const token = jwt.sign(
       {
         userId: targetUser.id,
+        role: targetUser.role || 'CUSTOMER',
+        tokenType: 'session',
         impersonated: true,
         adminId: req.user.id
       },
-      process.env.JWT_SECRET || 'otb_plc_prod_jwt_secret_key_obsidian_trust_bank_2026_super_secure',
-      { expiresIn: '8h' }
+      getJwtSecret(),
+      { expiresIn: '2h' }
+    );
+
+    await pool.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+       VALUES (?, ?, 'ADMIN_IMPERSONATE_USER', ?, ?, ?)`,
+      [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ targetUserId: targetUser.id, targetEmail: targetUser.email })]
     );
 
     return res.status(200).json({
@@ -640,6 +784,7 @@ async function impersonateUser(req, res) {
       user: {
         id: targetUser.id,
         role: targetUser.role,
+        status: targetUser.status,
         firstName: targetUser.first_name,
         lastName: targetUser.last_name,
         fullName: `${targetUser.first_name} ${targetUser.last_name}`,
@@ -647,13 +792,13 @@ async function impersonateUser(req, res) {
         impersonated: true,
         adminId: req.user.id
       },
-      account: {
+      account: targetUser.account_id ? {
         id: targetUser.account_id,
         accountNumber: targetUser.account_number,
         currency: targetUser.currency,
         availableBalance: targetUser.available_balance,
         ledgerBalance: targetUser.ledger_balance
-      }
+      } : null
     });
   } catch (err) {
     console.error('Error in admin.impersonateUser:', err);
@@ -771,6 +916,14 @@ async function sendCustomEmail(req, res) {
       console.warn('Could not write audit log for custom email:', auditErr.message);
     }
 
+    if (!dispatchResult.success) {
+      return res.status(502).json({
+        success: false,
+        message: dispatchResult.error?.message || 'Email dispatch failed via Resend.',
+        data: dispatchResult
+      });
+    }
+
     return res.status(200).json({
       success: true,
       message: dispatchResult.simulated
@@ -867,15 +1020,17 @@ async function generateTransactionHistory(req, res) {
       distribution = 'BALANCED',
       updateBalance = true,
       customTransactions
-    } = req.body;
+    } = req.body || {};
+
+    await conn.beginTransaction();
 
     const [accounts] = await conn.execute(
-      `SELECT id, currency, available_balance, ledger_balance, account_number FROM accounts WHERE user_id = ? LIMIT 1`,
+      `SELECT id, currency, available_balance, ledger_balance, account_number FROM accounts WHERE user_id = ? LIMIT 1 FOR UPDATE`,
       [userId]
     );
 
     if (accounts.length === 0) {
-      conn.release();
+      await conn.rollback();
       return res.status(404).json({ success: false, message: 'Customer account not found.' });
     }
 
@@ -883,25 +1038,30 @@ async function generateTransactionHistory(req, res) {
     let toInsert = [];
 
     if (Array.isArray(customTransactions) && customTransactions.length > 0) {
-      toInsert = customTransactions.map(t => ({
-        id: uuidv4(),
-        accountId: account.id,
-        referenceNumber: t.referenceNumber || `TXN-OTB-${Math.floor(100000000 + Math.random() * 900000000)}`,
-        type: (t.type || 'CREDIT').toUpperCase(),
-        channel: t.channel || 'DOMESTIC_TRANSFER',
-        amount: parseFloat(t.amount) || 100,
-        fee: parseFloat(t.fee) || 0,
-        currency: account.currency || 'USD',
-        counterpartyName: t.counterpartyName || 'Global Treasury Clearing',
-        counterpartyBank: t.counterpartyBank || 'Barclays Bank Plc, London',
-        counterpartyAccount: t.counterpartyAccount || 'GB29BARC20000084729104',
-        narration: t.narration || 'Institutional Ledger Transaction',
-        status: t.status || 'COMPLETED',
-        postDate: t.postDate || new Date().toISOString().slice(0, 19).replace('T', ' ')
-      }));
+      toInsert = customTransactions.map(t => {
+        const txType = String(t.type || 'CREDIT').toUpperCase();
+        const txChan = VALID_TXN_CHANNELS.has(t.channel) ? t.channel : 'DOMESTIC_TRANSFER';
+        const txStat = VALID_TXN_STATUSES.has(t.status) ? t.status : 'COMPLETED';
+        return {
+          id: uuidv4(),
+          accountId: account.id,
+          referenceNumber: t.referenceNumber || generateRef('TXN-OTB'),
+          type: txType === 'DEBIT' ? 'DEBIT' : 'CREDIT',
+          channel: txChan,
+          amount: roundMoney(parseFloat(t.amount) || 100),
+          fee: roundMoney(parseFloat(t.fee) || 0),
+          currency: account.currency || 'USD',
+          counterpartyName: t.counterpartyName || 'Global Treasury Clearing',
+          counterpartyBank: t.counterpartyBank || 'Barclays Bank Plc, London',
+          counterpartyAccount: t.counterpartyAccount || 'GB29BARC20000084729104',
+          narration: t.narration || 'Institutional Ledger Transaction',
+          status: txStat,
+          postDate: t.postDate || new Date().toISOString().slice(0, 19).replace('T', ' ')
+        };
+      });
     } else {
       if (!startDate || !endDate) {
-        conn.release();
+        await conn.rollback();
         return res.status(400).json({ success: false, message: 'Start date and end date are required.' });
       }
 
@@ -923,20 +1083,18 @@ async function generateTransactionHistory(req, res) {
         const tpl = poolList[Math.floor(Math.random() * poolList.length)];
 
         const rawAmount = minA + (Math.random() * (maxA - minA));
-        const amount = (Math.random() > 0.5) 
-          ? Math.round(rawAmount / 10) * 10 
-          : parseFloat(rawAmount.toFixed(2));
-
-        const refNum = `TXN-OTB-${Math.floor(100000000 + Math.random() * 900000000)}`;
+        const amount = (Math.random() > 0.5)
+          ? Math.round(rawAmount / 10) * 10
+          : roundMoney(rawAmount);
 
         toInsert.push({
           id: uuidv4(),
           accountId: account.id,
-          referenceNumber: refNum,
+          referenceNumber: generateRef('TXN-OTB'),
           type,
           channel: tpl.channel,
           amount,
-          fee: 0.0000,
+          fee: 0.00,
           currency: account.currency || 'USD',
           counterpartyName: tpl.name,
           counterpartyBank: tpl.bank,
@@ -948,20 +1106,18 @@ async function generateTransactionHistory(req, res) {
       }
     }
 
-    await conn.beginTransaction();
-
     let netChange = 0;
     for (const tx of toInsert) {
       if (tx.type === 'CREDIT') {
-        netChange += tx.amount;
+        netChange = roundMoney(netChange + tx.amount - tx.fee);
       } else {
-        netChange -= tx.amount;
+        netChange = roundMoney(netChange - (tx.amount + tx.fee));
       }
 
       await conn.execute(
         `INSERT INTO transactions (
-          id, account_id, reference_number, transaction_type, channel, 
-          amount, fee, currency, counterparty_name, counterparty_bank, 
+          id, account_id, reference_number, transaction_type, channel,
+          amount, fee, currency, counterparty_name, counterparty_bank,
           counterparty_account, narration, status, post_date
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
@@ -985,8 +1141,8 @@ async function generateTransactionHistory(req, res) {
 
     let updatedBalances = null;
     if (updateBalance) {
-      let newAvail = parseFloat(account.available_balance) + netChange;
-      let newLedger = parseFloat(account.ledger_balance) + netChange;
+      let newAvail = roundMoney(parseFloat(account.available_balance) + netChange);
+      let newLedger = roundMoney(parseFloat(account.ledger_balance) + netChange);
       if (newAvail < 0) newAvail = 0;
       if (newLedger < 0) newLedger = 0;
 
@@ -994,6 +1150,7 @@ async function generateTransactionHistory(req, res) {
         `UPDATE accounts SET available_balance = ?, ledger_balance = ? WHERE id = ?`,
         [newAvail, newLedger, account.id]
       );
+      await syncPrimaryWallet(conn, account.id);
       updatedBalances = { availableBalance: newAvail.toFixed(2), ledgerBalance: newLedger.toFixed(2) };
     }
 
@@ -1001,11 +1158,12 @@ async function generateTransactionHistory(req, res) {
       `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata) VALUES (?, ?, ?, ?, ?, ?)`,
       [
         uuidv4(),
-        userId,
+        req.user.id,
         'ADMIN_BATCH_TRANSACTIONS_INSERTED',
-        req.ip || '127.0.0.1',
-        req.headers['user-agent'] || 'Admin Console',
+        req.user.clientIp || '127.0.0.1',
+        (req.headers['user-agent'] || 'Admin Console').slice(0, 255),
         JSON.stringify({
+          targetUserId: userId,
           insertedCount: toInsert.length,
           netChange,
           startDate,
@@ -1016,24 +1174,24 @@ async function generateTransactionHistory(req, res) {
     );
 
     await conn.commit();
-    conn.release();
 
     return res.status(200).json({
       success: true,
-      message: `Successfully inserted ${toInsert.length} historical transactions for this customer from ${startDate} to ${endDate}.`,
+      message: `Successfully inserted ${toInsert.length} historical transactions for this customer.`,
       count: toInsert.length,
       netChange: netChange.toFixed(2),
       updatedBalances,
       insertedTransactions: toInsert
     });
   } catch (err) {
-    await conn.rollback();
-    conn.release();
+    await conn.rollback().catch(() => {});
     console.error('Error in generateTransactionHistory:', err);
     return res.status(500).json({
       success: false,
-      message: err.message || 'Failed to insert transaction history.'
+      message: 'Failed to insert transaction history.'
     });
+  } finally {
+    conn.release();
   }
 }
 
@@ -1054,55 +1212,61 @@ async function insertCustomTransaction(req, res) {
       status = 'COMPLETED',
       postDate,
       updateBalance = true
-    } = req.body;
+    } = req.body || {};
 
-    const txAmount = parseFloat(amount);
+    const safeType = String(type).toUpperCase();
+    if (!['CREDIT', 'DEBIT'].includes(safeType)) {
+      return res.status(400).json({ success: false, message: 'Transaction type must be CREDIT or DEBIT.' });
+    }
+    const safeChannel = VALID_TXN_CHANNELS.has(channel) ? channel : 'DOMESTIC_TRANSFER';
+    const safeStatus = VALID_TXN_STATUSES.has(status) ? status : 'COMPLETED';
+
+    const txAmount = roundMoney(parseFloat(amount));
     if (isNaN(txAmount) || txAmount <= 0) {
-      conn.release();
       return res.status(400).json({ success: false, message: 'Valid positive amount is required.' });
     }
 
+    await conn.beginTransaction();
+
     const [accounts] = await conn.execute(
-      `SELECT id, currency, available_balance, ledger_balance FROM accounts WHERE user_id = ? LIMIT 1`,
+      `SELECT id, currency, available_balance, ledger_balance FROM accounts WHERE user_id = ? LIMIT 1 FOR UPDATE`,
       [userId]
     );
 
     if (accounts.length === 0) {
-      conn.release();
+      await conn.rollback();
       return res.status(404).json({ success: false, message: 'Account not found for this user.' });
     }
 
     const account = accounts[0];
     const txId = uuidv4();
-    const refNum = referenceNumber && referenceNumber.trim() 
-      ? referenceNumber.trim() 
-      : `TXN-OTB-${Math.floor(100000000 + Math.random() * 900000000)}`;
+    const refNum = typeof referenceNumber === 'string' && referenceNumber.trim()
+      ? referenceNumber.trim()
+      : generateRef('TXN-OTB');
 
-    const pDate = postDate && postDate.trim() 
-      ? postDate.trim().replace('T', ' ') 
+    const pDate = typeof postDate === 'string' && postDate.trim()
+      ? postDate.trim().replace('T', ' ')
       : new Date().toISOString().slice(0, 19).replace('T', ' ');
-
-    await conn.beginTransaction();
 
     await conn.execute(
       `INSERT INTO transactions (
-        id, account_id, reference_number, transaction_type, channel, 
-        amount, fee, currency, counterparty_name, counterparty_bank, 
+        id, account_id, reference_number, transaction_type, channel,
+        amount, fee, currency, counterparty_name, counterparty_bank,
         counterparty_account, narration, status, post_date
       ) VALUES (?, ?, ?, ?, ?, ?, 0.0000, ?, ?, ?, ?, ?, ?, ?)`,
       [
         txId,
         account.id,
         refNum,
-        type.toUpperCase(),
-        channel,
+        safeType,
+        safeChannel,
         txAmount,
         account.currency || 'USD',
         counterpartyName || 'Institutional Counterparty',
         counterpartyBank || 'Commercial Banking Clearing',
         counterpartyAccount || '00000000',
-        narration || `Administrative ${type} Transaction`,
-        status,
+        narration || `Administrative ${safeType} Transaction`,
+        safeStatus,
         pDate
       ]
     );
@@ -1111,22 +1275,27 @@ async function insertCustomTransaction(req, res) {
     if (updateBalance) {
       let newAvail = parseFloat(account.available_balance);
       let newLedger = parseFloat(account.ledger_balance);
-      if (type.toUpperCase() === 'CREDIT') {
-        newAvail += txAmount;
-        newLedger += txAmount;
+      if (safeType === 'CREDIT') {
+        newAvail = roundMoney(newAvail + txAmount);
+        newLedger = roundMoney(newLedger + txAmount);
       } else {
-        newAvail = Math.max(0, newAvail - txAmount);
-        newLedger = Math.max(0, newLedger - txAmount);
+        newAvail = roundMoney(Math.max(0, newAvail - txAmount));
+        newLedger = roundMoney(Math.max(0, newLedger - txAmount));
       }
       await conn.execute(
         `UPDATE accounts SET available_balance = ?, ledger_balance = ? WHERE id = ?`,
         [newAvail, newLedger, account.id]
       );
+      await syncPrimaryWallet(conn, account.id);
       updatedBalances = { availableBalance: newAvail.toFixed(2), ledgerBalance: newLedger.toFixed(2) };
     }
 
+    await conn.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata) VALUES (?, ?, ?, ?, ?, ?)`,
+      [uuidv4(), req.user.id, 'ADMIN_CUSTOM_TRANSACTION_INSERTED', req.user.clientIp || '127.0.0.1', (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ targetUserId: userId, txId, refNum, safeType, txAmount })]
+    );
+
     await conn.commit();
-    conn.release();
 
     return res.status(200).json({
       success: true,
@@ -1134,20 +1303,21 @@ async function insertCustomTransaction(req, res) {
       transaction: {
         id: txId,
         referenceNumber: refNum,
-        type,
+        type: safeType,
         amount: txAmount,
         postDate: pDate,
         updatedBalances
       }
     });
   } catch (err) {
-    await conn.rollback();
-    conn.release();
+    await conn.rollback().catch(() => {});
     console.error('Error in insertCustomTransaction:', err);
     return res.status(500).json({
       success: false,
-      message: err.message || 'Failed to insert custom transaction.'
+      message: 'Failed to insert custom transaction.'
     });
+  } finally {
+    conn.release();
   }
 }
 
@@ -1156,11 +1326,11 @@ async function getUserTransactions(req, res) {
   try {
     const { id: userId } = req.params;
     const [rows] = await pool.execute(
-      `SELECT t.*, a.account_number 
-       FROM transactions t 
-       JOIN accounts a ON t.account_id = a.id 
-       WHERE a.user_id = ? 
-       ORDER BY t.post_date DESC 
+      `SELECT t.*, a.account_number
+       FROM transactions t
+       JOIN accounts a ON t.account_id = a.id
+       WHERE a.user_id = ?
+       ORDER BY t.post_date DESC
        LIMIT 100`,
       [userId]
     );
@@ -1171,56 +1341,65 @@ async function getUserTransactions(req, res) {
   }
 }
 
-// 15. Delete / Rollback Transaction
+// 15. Delete / Rollback Transaction (locked inside transaction + refunds fee!)
 async function deleteTransaction(req, res) {
   const conn = await pool.getConnection();
   try {
     const { transactionId } = req.params;
-    const { reverseBalance = false } = req.body;
+    const { reverseBalance = false } = req.body || {};
+
+    await conn.beginTransaction();
 
     const [rows] = await conn.execute(
-      `SELECT t.*, a.id AS account_id, a.available_balance, a.ledger_balance 
-       FROM transactions t 
-       JOIN accounts a ON t.account_id = a.id 
-       WHERE t.id = ? LIMIT 1`,
+      `SELECT t.*, a.id AS account_id, a.available_balance, a.ledger_balance
+       FROM transactions t
+       JOIN accounts a ON t.account_id = a.id
+       WHERE t.id = ? FOR UPDATE`,
       [transactionId]
     );
 
     if (rows.length === 0) {
-      conn.release();
+      await conn.rollback();
       return res.status(404).json({ success: false, message: 'Transaction not found.' });
     }
 
     const tx = rows[0];
-    await conn.beginTransaction();
 
     if (reverseBalance) {
-      const amt = parseFloat(tx.amount);
+      const amt = parseFloat(tx.amount || 0);
+      const fee = parseFloat(tx.fee || 0);
       let newAvail = parseFloat(tx.available_balance);
       let newLedger = parseFloat(tx.ledger_balance);
       if (tx.transaction_type === 'CREDIT') {
-        newAvail = Math.max(0, newAvail - amt);
-        newLedger = Math.max(0, newLedger - amt);
+        newAvail = roundMoney(Math.max(0, newAvail - amt));
+        newLedger = roundMoney(Math.max(0, newLedger - amt));
       } else {
-        newAvail += amt;
-        newLedger += amt;
+        newAvail = roundMoney(newAvail + amt + fee);
+        newLedger = roundMoney(newLedger + amt + fee);
       }
       await conn.execute(
         `UPDATE accounts SET available_balance = ?, ledger_balance = ? WHERE id = ?`,
         [newAvail, newLedger, tx.account_id]
       );
+      await syncPrimaryWallet(conn, tx.account_id);
     }
 
     await conn.execute(`DELETE FROM transactions WHERE id = ?`, [transactionId]);
+
+    await conn.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata) VALUES (?, ?, ?, ?, ?, ?)`,
+      [uuidv4(), req.user.id, 'ADMIN_TRANSACTION_DELETED', req.user.clientIp || '127.0.0.1', (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ transactionId, referenceNumber: tx.reference_number, reverseBalance })]
+    );
+
     await conn.commit();
-    conn.release();
 
     return res.status(200).json({ success: true, message: 'Transaction deleted successfully.' });
   } catch (err) {
-    await conn.rollback();
-    conn.release();
+    await conn.rollback().catch(() => {});
     console.error('Error in deleteTransaction:', err);
     return res.status(500).json({ success: false, message: 'Failed to delete transaction.' });
+  } finally {
+    conn.release();
   }
 }
 

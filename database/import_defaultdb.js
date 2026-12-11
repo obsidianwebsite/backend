@@ -50,7 +50,9 @@ async function importDefaultDb() {
     }
 
     console.log(`📄 Reading SQL file: defaultdb_import.sql...`);
-    const sqlContent = fs.readFileSync(sqlFilePath, 'utf8');
+    let sqlContent = fs.readFileSync(sqlFilePath, 'utf8');
+    sqlContent = sqlContent.replace(/CREATE DATABASE IF NOT EXISTS[^;]+;/gi, '');
+    sqlContent = sqlContent.replace(/USE `?[^;`]+`?;/gi, '');
 
     console.log(`⚡ Executing database import into '${database}'...`);
     await connection.query(sqlContent);

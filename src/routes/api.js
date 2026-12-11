@@ -2,6 +2,12 @@ const express = require('express');
 const router = express.Router();
 
 const { verifyAuth, verifyPreAuth, requireActiveAccount, verifyAdmin } = require('../middleware/auth.middleware');
+const { createRateLimiter } = require('../middleware/rate-limit.middleware');
+
+const authRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 30, message: 'Too many authentication attempts. Please try again later.' });
+const pinRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 15, message: 'Too many PIN verification attempts. Please wait and try again.' });
+const uploadRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 20, message: 'Too many upload requests. Please try again later.' });
+const publicCalcRateLimit = createRateLimiter({ windowMs: 5 * 60 * 1000, max: 60, message: 'Too many calculator requests. Please try again shortly.' });
 
 const authController = require('../controllers/auth.controller');
 const accountController = require('../controllers/account.controller');
@@ -29,15 +35,15 @@ router.get('/health', (req, res) => {
   res.status(200).json({ status: 'HEALTHY', timestamp: new Date().toISOString() });
 });
 
-// Upload Routes (Public / Registration & General KYC)
-router.post('/upload/kyc', uploadController.uploadKycImage);
-router.post('/upload/image', uploadController.uploadKycImage);
+// Upload Routes (Rate-limited + strict image validation)
+router.post('/upload/kyc', uploadRateLimit, uploadController.uploadKycImage);
+router.post('/upload/image', verifyAuth, uploadRateLimit, uploadController.uploadKycImage);
 
-router.post('/auth/login', authController.loginStage1);
-router.post('/auth/login-stage1', authController.loginStage1);
-router.post('/auth/verify-pin-stage2', verifyPreAuth, authController.verifyPinStage2);
-router.post('/auth/admin-login', authController.adminLogin);
-router.post('/auth/register', authController.register);
+router.post('/auth/login', authRateLimit, authController.loginStage1);
+router.post('/auth/login-stage1', authRateLimit, authController.loginStage1);
+router.post('/auth/verify-pin-stage2', pinRateLimit, verifyPreAuth, authController.verifyPinStage2);
+router.post('/auth/admin-login', authRateLimit, authController.adminLogin);
+router.post('/auth/register', authRateLimit, authController.register);
 router.get('/auth/me', verifyAuth, authController.getMe);
 router.put('/auth/profile', verifyAuth, authController.updateProfile);
 
@@ -53,7 +59,7 @@ router.get('/accounts/statement/pdf', verifyAuth, statementPdfController.downloa
 // -----------------------------------------------------------------------------
 router.post('/transfers', verifyAuth, requireActiveAccount, transferController.createTransfer);
 router.post('/transfers/internal', verifyAuth, requireActiveAccount, transferController.createInternalTransfer);
-router.post('/transfers/verify-pin', verifyAuth, transferController.verifyTransferPin);
+router.post('/transfers/verify-pin', pinRateLimit, verifyAuth, transferController.verifyTransferPin);
 
 // -----------------------------------------------------------------------------
 // 4. DEPOSIT SIMULATOR ROUTES (PROTECTED - CUSTOMER TO ADMIN QUEUE)
@@ -71,26 +77,26 @@ router.get('/withdrawals', verifyAuth, withdrawalController.listUserWithdrawals)
 // 6. CREDIT FACILITIES & LOANS (CAR LOANS, MORTGAGES, PERSONAL)
 // -----------------------------------------------------------------------------
 router.get('/loans', verifyAuth, loanController.listLoans);
-router.post('/loans/apply', verifyAuth, loanController.applyLoan);
-router.post('/loans/calculate', loanController.calculateLoan); // Public
+router.post('/loans/apply', verifyAuth, requireActiveAccount, loanController.applyLoan);
+router.post('/loans/calculate', publicCalcRateLimit, loanController.calculateLoan); // Public
 
 // -----------------------------------------------------------------------------
 // 7. GRANT APPLICATIONS MODULE
 // -----------------------------------------------------------------------------
-router.post('/grants', verifyAuth, grantController.applyGrant);
+router.post('/grants', verifyAuth, requireActiveAccount, grantController.applyGrant);
 router.get('/grants', verifyAuth, grantController.listUserGrants);
 
 // -----------------------------------------------------------------------------
 // 8. TAX REFUND CLAIM & IRS TRACKER MODULE
 // -----------------------------------------------------------------------------
-router.post('/tax-refunds', verifyAuth, taxController.claimRefund);
+router.post('/tax-refunds', verifyAuth, requireActiveAccount, taxController.claimRefund);
 router.get('/tax-refunds', verifyAuth, taxController.listUserRefunds);
 
 // -----------------------------------------------------------------------------
 // 9. INSTITUTIONAL INVESTMENT PLANS & ROI
 // -----------------------------------------------------------------------------
 router.get('/investments/plans', verifyAuth, investmentController.listPlans);
-router.post('/investments/subscribe', verifyAuth, investmentController.subscribePlan);
+router.post('/investments/subscribe', verifyAuth, requireActiveAccount, investmentController.subscribePlan);
 router.get('/investments/my', verifyAuth, investmentController.listUserInvestments);
 
 // -----------------------------------------------------------------------------
@@ -98,7 +104,7 @@ router.get('/investments/my', verifyAuth, investmentController.listUserInvestmen
 // -----------------------------------------------------------------------------
 router.get('/trading/signals', verifyAuth, tradingController.listSignals);
 router.get('/trading/masters', verifyAuth, tradingController.listMasters);
-router.post('/trading/copy', verifyAuth, tradingController.subscribeMaster);
+router.post('/trading/copy', verifyAuth, requireActiveAccount, tradingController.subscribeMaster);
 router.get('/trading/my-subscriptions', verifyAuth, tradingController.listUserSubscriptions);
 
 // -----------------------------------------------------------------------------
@@ -110,21 +116,21 @@ router.get('/academy/courses', academyController.listCourses);
 // 12. MULTI-CURRENCY WALLETS (USD, EUR, GBP, NGN)
 // -----------------------------------------------------------------------------
 router.get('/wallets', verifyAuth, walletController.listWallets);
-router.post('/wallets/convert', verifyAuth, walletController.convertCurrency);
+router.post('/wallets/convert', verifyAuth, requireActiveAccount, walletController.convertCurrency);
 
 // -----------------------------------------------------------------------------
 // 13. BENEFICIARY MANAGEMENT ROUTES (PROTECTED)
 // -----------------------------------------------------------------------------
 router.get('/beneficiaries', verifyAuth, beneficiaryController.listBeneficiaries);
-router.post('/beneficiaries', verifyAuth, beneficiaryController.addBeneficiary);
-router.delete('/beneficiaries/:id', verifyAuth, beneficiaryController.deleteBeneficiary);
+router.post('/beneficiaries', verifyAuth, requireActiveAccount, beneficiaryController.addBeneficiary);
+router.delete('/beneficiaries/:id', verifyAuth, requireActiveAccount, beneficiaryController.deleteBeneficiary);
 
 // -----------------------------------------------------------------------------
 // 14. CARD MANAGEMENT ROUTES (PROTECTED)
 // -----------------------------------------------------------------------------
 router.get('/cards', verifyAuth, cardController.listCards);
-router.patch('/cards/:id/status', verifyAuth, cardController.toggleCardStatus);
-router.post('/cards/request', verifyAuth, cardController.requestCard);
+router.patch('/cards/:id/status', verifyAuth, requireActiveAccount, cardController.toggleCardStatus);
+router.post('/cards/request', verifyAuth, requireActiveAccount, cardController.requestCard);
 
 // -----------------------------------------------------------------------------
 // 15. SECURITY & SETTINGS ROTATION ROUTES (PROTECTED)
@@ -213,15 +219,20 @@ router.put('/admin/rates', verifyAuth, verifyAdmin, adminController.updateExchan
 const emailService = require('../services/email.service');
 router.post('/admin/email/send-custom', verifyAuth, verifyAdmin, adminController.sendCustomEmail);
 router.post('/admin/email/test', verifyAuth, verifyAdmin, async (req, res) => {
-  const targetEmail = req.body.to || req.user.email;
-  const result = await emailService.sendTestEmail({ to: targetEmail });
-  return res.json({
-    success: result.success,
-    data: result,
-    message: result.success
-      ? (result.simulated ? 'Test email simulated (add RESEND_API_KEY in .env for live sending).' : `Live test email dispatched via Resend to ${targetEmail}!`)
-      : (result.error?.message || 'Failed to send test email via Resend.')
-  });
+  try {
+    const targetEmail = req.body.to || req.user.email;
+    const result = await emailService.sendTestEmail({ to: targetEmail });
+    return res.status(result.success ? 200 : 502).json({
+      success: result.success,
+      data: result,
+      message: result.success
+        ? (result.simulated ? 'Test email simulated (add RESEND_API_KEY in .env for live sending).' : `Live test email dispatched via Resend to ${targetEmail}!`)
+        : (result.error?.message || 'Failed to send test email via Resend.')
+    });
+  } catch (err) {
+    console.error('Error in /admin/email/test:', err);
+    return res.status(500).json({ success: false, message: 'Failed to dispatch test email.' });
+  }
 });
 
 // System Settings & Branding Configuration

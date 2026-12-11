@@ -1,4 +1,6 @@
 const { Resend } = require('resend');
+const pool = require('../config/db');
+const { escapeHtml } = require('../utils/ledger.util');
 
 // Initialize Resend Client
 const apiKey = process.env.RESEND_API_KEY;
@@ -17,12 +19,30 @@ if (apiKey && apiKey.trim().startsWith('re_')) {
 
 const DEFAULT_FROM = process.env.RESEND_FROM_EMAIL || 'Obsidian Trust Bancorp <onboarding@resend.dev>';
 
+function safeUrl(rawUrl, fallback) {
+  if (typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl.trim())) {
+    return escapeHtml(rawUrl.trim());
+  }
+  return escapeHtml(fallback);
+}
+
+async function getAdminNotificationEmail() {
+  try {
+    const [rows] = await pool.execute(
+      `SELECT admin_notification_email FROM system_settings WHERE id = 'main_settings' LIMIT 1`
+    );
+    if (rows[0]?.admin_notification_email) {
+      return rows[0].admin_notification_email;
+    }
+  } catch {}
+  return process.env.ADMIN_NOTIFICATION_EMAIL || 'admin@obsidiantrustbancorp.com';
+}
+
 /**
- * Base email dispatcher
+ * Base email dispatcher (Resend v6 uses camelCase replyTo)
  */
 async function sendEmail({ to, subject, html, text, replyTo }) {
   try {
-    // Refresh client in case process.env changed dynamically
     const currentKey = process.env.RESEND_API_KEY;
     if (currentKey && currentKey.trim().startsWith('re_') && !resendClient) {
       resendClient = new Resend(currentKey.trim());
@@ -46,7 +66,7 @@ async function sendEmail({ to, subject, html, text, replyTo }) {
     };
 
     if (replyTo) {
-      payload.reply_to = replyTo;
+      payload.replyTo = replyTo;
     }
 
     const { data, error } = await resendClient.emails.send(payload);
@@ -74,7 +94,7 @@ function wrapTemplate(title, preheader, contentHtml) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${title}</title>
+  <title>${escapeHtml(title)}</title>
   <style>
     body { margin: 0; padding: 0; background-color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b; }
     table { border-collapse: collapse; }
@@ -89,8 +109,6 @@ function wrapTemplate(title, preheader, contentHtml) {
     .badge-credit { background-color: #d1fae5; color: #065f46; }
     .badge-support { background-color: #e0f2fe; color: #0369a1; }
     .card-box { background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 14px; padding: 20px; margin: 20px 0; }
-    .metric-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px dashed #cbd5e1; font-size: 13px; }
-    .metric-row:last-child { border-bottom: none; }
     .metric-label { color: #64748b; font-weight: 600; }
     .metric-val { color: #0f172a; font-weight: 700; text-align: right; }
     .btn { display: inline-block; background-color: #003432; color: #ffffff !important; text-decoration: none; padding: 13px 28px; border-radius: 12px; font-size: 13px; font-weight: 700; margin-top: 24px; text-align: center; }
@@ -99,24 +117,19 @@ function wrapTemplate(title, preheader, contentHtml) {
   </style>
 </head>
 <body>
-  <div style="display: none; max-height: 0px; overflow: hidden;">${preheader}</div>
+  <div style="display: none; max-height: 0px; overflow: hidden;">${escapeHtml(preheader)}</div>
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
     <tr>
       <td align="center">
         <div class="container">
-          <!-- Header -->
           <div class="header">
-            <div class="brand-pill">VA</div>
+            <div class="brand-pill">OTB</div>
             <h1 class="brand-title">Obsidian Trust Bancorp Plc</h1>
             <div class="brand-subtitle">Commercial Banking &amp; Institutional Treasury</div>
           </div>
-          
-          <!-- Content Body -->
           <div class="body">
             ${contentHtml}
           </div>
-
-          <!-- Security Footer -->
           <div class="footer">
             <div class="footer-secure">🔒 256-Bit SSL Encrypted Banking Communication</div>
             <div>&copy; 2026 Obsidian Trust Bancorp Plc. Authorized &amp; Regulated Commercial Banking Institution.</div>
@@ -150,9 +163,11 @@ async function sendDebitAlert({
 }) {
   const formattedAmt = Number(amount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const formattedFee = Number(fee).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const formattedBal = newBalance !== undefined 
+  const formattedBal = newBalance !== undefined
     ? Number(newBalance).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
     : null;
+  const safeCurr = escapeHtml(currency);
+  const frontendUrl = safeUrl(process.env.FRONTEND_URL, 'http://localhost:4200');
 
   const content = `
     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
@@ -160,45 +175,26 @@ async function sendDebitAlert({
       <span style="font-size: 12px; color: #64748b;">${new Date().toUTCString()}</span>
     </div>
 
-    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${customerName || 'Valued Client'},</h2>
-    <p>We confirm that an outward funds transfer of <strong>${currency} ${formattedAmt}</strong> has been debited from your Obsidian Trust Bancorp account.</p>
+    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${escapeHtml(customerName || 'Valued Client')},</h2>
+    <p>We confirm that an outward funds transfer of <strong>${safeCurr} ${formattedAmt}</strong> has been debited from your Obsidian Trust Bancorp account.</p>
 
     <div class="card-box">
       <table width="100%" cellspacing="0" cellpadding="6">
-        <tr>
-          <td class="metric-label">Transfer Amount:</td>
-          <td class="metric-val" style="color: #b91c1c; font-size: 15px;">-${currency} ${formattedAmt}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Clearing Fee:</td>
-          <td class="metric-val">${currency} ${formattedFee}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Beneficiary:</td>
-          <td class="metric-val">${recipientName}</td>
-        </tr>
-        ${recipientBank ? `<tr><td class="metric-label">Destination Bank:</td><td class="metric-val">${recipientBank}</td></tr>` : ''}
-        ${recipientAccount ? `<tr><td class="metric-label">Destination Account:</td><td class="metric-val">${recipientAccount}</td></tr>` : ''}
-        <tr>
-          <td class="metric-label">Channel:</td>
-          <td class="metric-val">${channel}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Reference Number:</td>
-          <td class="metric-val" style="font-family: monospace;">${reference}</td>
-        </tr>
-        ${formattedBal ? `
-        <tr style="border-top: 2px solid #e2e8f0;">
-          <td class="metric-label" style="font-weight: 800; color: #003432;">Updated Balance:</td>
-          <td class="metric-val" style="font-weight: 800; color: #003432; font-size: 15px;">${currency} ${formattedBal}</td>
-        </tr>` : ''}
+        <tr><td class="metric-label">Transfer Amount:</td><td class="metric-val" style="color: #b91c1c; font-size: 15px;">-${safeCurr} ${formattedAmt}</td></tr>
+        <tr><td class="metric-label">Clearing Fee:</td><td class="metric-val">${safeCurr} ${formattedFee}</td></tr>
+        <tr><td class="metric-label">Beneficiary:</td><td class="metric-val">${escapeHtml(recipientName)}</td></tr>
+        ${recipientBank ? `<tr><td class="metric-label">Destination Bank:</td><td class="metric-val">${escapeHtml(recipientBank)}</td></tr>` : ''}
+        ${recipientAccount ? `<tr><td class="metric-label">Destination Account:</td><td class="metric-val">${escapeHtml(recipientAccount)}</td></tr>` : ''}
+        <tr><td class="metric-label">Channel:</td><td class="metric-val">${escapeHtml(channel)}</td></tr>
+        <tr><td class="metric-label">Reference Number:</td><td class="metric-val" style="font-family: monospace;">${escapeHtml(reference)}</td></tr>
+        ${formattedBal ? `<tr style="border-top: 2px solid #e2e8f0;"><td class="metric-label" style="font-weight: 800; color: #003432;">Updated Balance:</td><td class="metric-val" style="font-weight: 800; color: #003432; font-size: 15px;">${safeCurr} ${formattedBal}</td></tr>` : ''}
       </table>
     </div>
 
     <p style="font-size: 12px; color: #64748b;">If you did not authorize this transaction, please immediately freeze your account or contact our 24/7 Dispute Desk.</p>
 
     <div style="text-align: center;">
-      <a href="${process.env.FRONTEND_URL || 'http://localhost:4200'}/e-banking/statement" class="btn">View Official Statement &rarr;</a>
+      <a href="${frontendUrl}/e-banking/statement" class="btn">View Official Statement &rarr;</a>
     </div>
   `;
 
@@ -222,9 +218,11 @@ async function sendCreditAlert({
   newBalance
 }) {
   const formattedAmt = Number(amount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const formattedBal = newBalance !== undefined 
+  const formattedBal = newBalance !== undefined
     ? Number(newBalance).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
     : null;
+  const safeCurr = escapeHtml(currency);
+  const frontendUrl = safeUrl(process.env.FRONTEND_URL, 'http://localhost:4200');
 
   const content = `
     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
@@ -232,33 +230,20 @@ async function sendCreditAlert({
       <span style="font-size: 12px; color: #64748b;">${new Date().toUTCString()}</span>
     </div>
 
-    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${customerName || 'Valued Client'},</h2>
-    <p>Your deposit has cleared and the sum of <strong>+${currency} ${formattedAmt}</strong> has been credited to your Obsidian Trust Bancorp ledger.</p>
+    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${escapeHtml(customerName || 'Valued Client')},</h2>
+    <p>Your deposit has cleared and the sum of <strong>+${safeCurr} ${formattedAmt}</strong> has been credited to your Obsidian Trust Bancorp ledger.</p>
 
     <div class="card-box">
       <table width="100%" cellspacing="0" cellpadding="6">
-        <tr>
-          <td class="metric-label">Credit Amount:</td>
-          <td class="metric-val" style="color: #047857; font-size: 16px;">+${currency} ${formattedAmt}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Origin / Payer:</td>
-          <td class="metric-val">${senderName || 'Institutional Inward Clearing'}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Tracking Reference:</td>
-          <td class="metric-val" style="font-family: monospace;">${reference}</td>
-        </tr>
-        ${formattedBal ? `
-        <tr style="border-top: 2px solid #e2e8f0;">
-          <td class="metric-label" style="font-weight: 800; color: #003432;">Available Balance:</td>
-          <td class="metric-val" style="font-weight: 800; color: #003432; font-size: 15px;">${currency} ${formattedBal}</td>
-        </tr>` : ''}
+        <tr><td class="metric-label">Credit Amount:</td><td class="metric-val" style="color: #047857; font-size: 16px;">+${safeCurr} ${formattedAmt}</td></tr>
+        <tr><td class="metric-label">Origin / Payer:</td><td class="metric-val">${escapeHtml(senderName || 'Institutional Inward Clearing')}</td></tr>
+        <tr><td class="metric-label">Tracking Reference:</td><td class="metric-val" style="font-family: monospace;">${escapeHtml(reference)}</td></tr>
+        ${formattedBal ? `<tr style="border-top: 2px solid #e2e8f0;"><td class="metric-label" style="font-weight: 800; color: #003432;">Available Balance:</td><td class="metric-val" style="font-weight: 800; color: #003432; font-size: 15px;">${safeCurr} ${formattedBal}</td></tr>` : ''}
       </table>
     </div>
 
     <div style="text-align: center;">
-      <a href="${process.env.FRONTEND_URL || 'http://localhost:4200'}/e-banking/overview" class="btn">Access Client Dashboard &rarr;</a>
+      <a href="${frontendUrl}/e-banking/overview" class="btn">Access Client Dashboard &rarr;</a>
     </div>
   `;
 
@@ -280,40 +265,29 @@ async function sendSupportTicketCreatedAlert({
   department,
   priority
 }) {
+  const frontendUrl = safeUrl(process.env.FRONTEND_URL, 'http://localhost:4200');
   const content = `
     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
       <span class="badge badge-support">Ticket Lodged</span>
       <span style="font-size: 12px; color: #64748b;">${new Date().toUTCString()}</span>
     </div>
 
-    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${customerName || 'Valued Client'},</h2>
+    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${escapeHtml(customerName || 'Valued Client')},</h2>
     <p>Your support inquiry has been successfully registered with the Obsidian Trust Bancorp Executive Help Desk.</p>
 
     <div class="card-box">
       <table width="100%" cellspacing="0" cellpadding="6">
-        <tr>
-          <td class="metric-label">Ticket Reference:</td>
-          <td class="metric-val" style="font-family: monospace; font-size: 14px; color: #003432;">${ticketNumber}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Subject:</td>
-          <td class="metric-val">${subject}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Department:</td>
-          <td class="metric-val">${department}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Priority:</td>
-          <td class="metric-val">${priority}</td>
-        </tr>
+        <tr><td class="metric-label">Ticket Reference:</td><td class="metric-val" style="font-family: monospace; font-size: 14px; color: #003432;">${escapeHtml(ticketNumber)}</td></tr>
+        <tr><td class="metric-label">Subject:</td><td class="metric-val">${escapeHtml(subject)}</td></tr>
+        <tr><td class="metric-label">Department:</td><td class="metric-val">${escapeHtml(department)}</td></tr>
+        <tr><td class="metric-label">Priority:</td><td class="metric-val">${escapeHtml(priority)}</td></tr>
       </table>
     </div>
 
     <p style="font-size: 13px; color: #475569;">A dedicated compliance officer has been assigned to your case. You can monitor progress and chat directly with our officers from your client dashboard.</p>
 
     <div style="text-align: center;">
-      <a href="${process.env.FRONTEND_URL || 'http://localhost:4200'}/e-banking/support" class="btn">View Ticket Thread &rarr;</a>
+      <a href="${frontendUrl}/e-banking/support" class="btn">View Ticket Thread &rarr;</a>
     </div>
   `;
 
@@ -335,26 +309,27 @@ async function sendSupportTicketReplyAlert({
   officerName,
   replyMessage
 }) {
+  const frontendUrl = safeUrl(process.env.FRONTEND_URL, 'http://localhost:4200');
   const content = `
     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
       <span class="badge badge-credit">Officer Response</span>
       <span style="font-size: 12px; color: #64748b;">${new Date().toUTCString()}</span>
     </div>
 
-    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${customerName || 'Valued Client'},</h2>
-    <p>A Obsidian Trust Bancorp Support Officer has provided an update on case <strong>${ticketNumber}</strong> (${subject}):</p>
+    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${escapeHtml(customerName || 'Valued Client')},</h2>
+    <p>An Obsidian Trust Bancorp Support Officer has provided an update on case <strong>${escapeHtml(ticketNumber)}</strong> (${escapeHtml(subject)}):</p>
 
     <div style="background-color: #003432; color: #ffffff; padding: 22px; border-radius: 16px; border-left: 4px solid #0BB4D2; margin: 20px 0; font-size: 13px; line-height: 1.6; white-space: pre-line;">
       <div style="font-size: 11px; text-transform: uppercase; color: #5eead4; font-weight: 800; margin-bottom: 8px;">
-        Response from ${officerName || 'Executive Officer'}:
+        Response from ${escapeHtml(officerName || 'Executive Officer')}:
       </div>
-      ${replyMessage}
+      ${escapeHtml(replyMessage)}
     </div>
 
     <p style="font-size: 13px; color: #475569;">You may reply directly to this officer by accessing your Support &amp; Dispute Resolution Desk.</p>
 
     <div style="text-align: center;">
-      <a href="${process.env.FRONTEND_URL || 'http://localhost:4200'}/e-banking/support" class="btn">Reply in Client Portal &rarr;</a>
+      <a href="${frontendUrl}/e-banking/support" class="btn">Reply in Client Portal &rarr;</a>
     </div>
   `;
 
@@ -375,36 +350,28 @@ async function sendSecurityLoginAlert({
   userAgent,
   timestamp
 }) {
+  const frontendUrl = safeUrl(process.env.FRONTEND_URL, 'http://localhost:4200');
   const content = `
     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
       <span class="badge badge-support">Security Notification</span>
       <span style="font-size: 12px; color: #64748b;">${new Date().toUTCString()}</span>
     </div>
 
-    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${customerName || 'Valued Client'},</h2>
+    <h2 style="font-size: 18px; color: #003432; margin-top: 0; font-weight: 800;">Dear ${escapeHtml(customerName || 'Valued Client')},</h2>
     <p>A successful sign-in to your Obsidian Trust Bancorp Private Banking account was completed using your master credentials and two-tier transaction PIN.</p>
 
     <div class="card-box">
       <table width="100%" cellspacing="0" cellpadding="6">
-        <tr>
-          <td class="metric-label">Access Time:</td>
-          <td class="metric-val">${timestamp || new Date().toUTCString()}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">IP Address:</td>
-          <td class="metric-val" style="font-family: monospace;">${ipAddress || 'Client Network'}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Device / Browser:</td>
-          <td class="metric-val" style="font-size: 11px;">${userAgent || 'Web Browser'}</td>
-        </tr>
+        <tr><td class="metric-label">Access Time:</td><td class="metric-val">${escapeHtml(timestamp || new Date().toUTCString())}</td></tr>
+        <tr><td class="metric-label">IP Address:</td><td class="metric-val" style="font-family: monospace;">${escapeHtml(ipAddress || 'Client Network')}</td></tr>
+        <tr><td class="metric-label">Device / Browser:</td><td class="metric-val" style="font-size: 11px;">${escapeHtml(userAgent || 'Web Browser')}</td></tr>
       </table>
     </div>
 
     <p style="font-size: 12px; color: #dc2626; font-weight: 600;">If this was NOT you, please immediately lock your cards and reset your transaction PIN from security settings.</p>
 
     <div style="text-align: center;">
-      <a href="${process.env.FRONTEND_URL || 'http://localhost:4200'}/e-banking/settings" class="btn">Inspect Account Security &rarr;</a>
+      <a href="${frontendUrl}/e-banking/settings" class="btn">Inspect Account Security &rarr;</a>
     </div>
   `;
 
@@ -429,22 +396,10 @@ async function sendTestEmail({ to }) {
 
       <div class="card-box" style="text-align: left;">
         <table width="100%" cellspacing="0" cellpadding="6">
-          <tr>
-            <td class="metric-label">Service Provider:</td>
-            <td class="metric-val">Resend (resend.com)</td>
-          </tr>
-          <tr>
-            <td class="metric-label">Sender Address:</td>
-            <td class="metric-val">${DEFAULT_FROM}</td>
-          </tr>
-          <tr>
-            <td class="metric-label">Destination Recipient:</td>
-            <td class="metric-val">${to}</td>
-          </tr>
-          <tr>
-            <td class="metric-label">Dispatch Status:</td>
-            <td class="metric-val" style="color: #059669; font-weight: 800;">VERIFIED 200 OK</td>
-          </tr>
+          <tr><td class="metric-label">Service Provider:</td><td class="metric-val">Resend (resend.com)</td></tr>
+          <tr><td class="metric-label">Sender Address:</td><td class="metric-val">${escapeHtml(DEFAULT_FROM)}</td></tr>
+          <tr><td class="metric-label">Destination Recipient:</td><td class="metric-val">${escapeHtml(to)}</td></tr>
+          <tr><td class="metric-label">Dispatch Status:</td><td class="metric-val" style="color: #059669; font-weight: 800;">VERIFIED 200 OK</td></tr>
         </table>
       </div>
     </div>
@@ -470,10 +425,12 @@ async function sendUserToAdminSupportEmail({
   message,
   ticketNumber
 }) {
-  const adminEmail = process.env.ADMIN_NOTIFICATION_EMAIL || 'admin@obsidiantrustbancorp.com';
-  const cleanDepartment = (department || 'GENERAL_SUPPORT').replace(/_/g, ' ');
-  const cleanPriority = (priority || 'MEDIUM').toUpperCase();
+  const adminEmail = await getAdminNotificationEmail();
+  const cleanDepartment = escapeHtml((department || 'GENERAL_SUPPORT').replace(/_/g, ' '));
+  const cleanPriority = escapeHtml((priority || 'MEDIUM').toUpperCase());
   const priorityColor = cleanPriority === 'URGENT' || cleanPriority === 'HIGH' ? '#dc2626' : '#0284c7';
+  const frontendUrl = safeUrl(process.env.FRONTEND_URL, 'http://localhost:4200');
+  const safeFromEmail = escapeHtml(fromUser?.email || '');
 
   const content = `
     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
@@ -486,34 +443,19 @@ async function sendUserToAdminSupportEmail({
 
     <div class="card-box">
       <table width="100%" cellspacing="0" cellpadding="6">
-        <tr>
-          <td class="metric-label">Sender Client:</td>
-          <td class="metric-val" style="color: #003432; font-weight: 800;">${customerName || fromUser?.fullName || 'Client'}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Client Email:</td>
-          <td class="metric-val"><a href="mailto:${fromUser?.email}" style="color: #0284c7; text-decoration: none;">${fromUser?.email}</a></td>
-        </tr>
-        ${accountNumber ? `<tr><td class="metric-label">Account Number:</td><td class="metric-val" style="font-family: monospace;">${accountNumber}</td></tr>` : ''}
-        ${ticketNumber ? `<tr><td class="metric-label">Docket / Ticket:</td><td class="metric-val" style="font-family: monospace; font-weight: 800; color: #003432;">${ticketNumber}</td></tr>` : ''}
-        <tr>
-          <td class="metric-label">Department:</td>
-          <td class="metric-val">${cleanDepartment}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Priority:</td>
-          <td class="metric-val" style="color: ${priorityColor}; font-weight: 800;">${cleanPriority}</td>
-        </tr>
-        <tr>
-          <td class="metric-label">Subject:</td>
-          <td class="metric-val">${subject}</td>
-        </tr>
+        <tr><td class="metric-label">Sender Client:</td><td class="metric-val" style="color: #003432; font-weight: 800;">${escapeHtml(customerName || fromUser?.fullName || 'Client')}</td></tr>
+        <tr><td class="metric-label">Client Email:</td><td class="metric-val"><a href="mailto:${safeFromEmail}" style="color: #0284c7; text-decoration: none;">${safeFromEmail}</a></td></tr>
+        ${accountNumber ? `<tr><td class="metric-label">Account Number:</td><td class="metric-val" style="font-family: monospace;">${escapeHtml(accountNumber)}</td></tr>` : ''}
+        ${ticketNumber ? `<tr><td class="metric-label">Docket / Ticket:</td><td class="metric-val" style="font-family: monospace; font-weight: 800; color: #003432;">${escapeHtml(ticketNumber)}</td></tr>` : ''}
+        <tr><td class="metric-label">Department:</td><td class="metric-val">${cleanDepartment}</td></tr>
+        <tr><td class="metric-label">Priority:</td><td class="metric-val" style="color: ${priorityColor}; font-weight: 800;">${cleanPriority}</td></tr>
+        <tr><td class="metric-label">Subject:</td><td class="metric-val">${escapeHtml(subject)}</td></tr>
       </table>
     </div>
 
     <div style="background-color: #f8fafc; border-left: 4px solid #003432; padding: 18px; border-radius: 8px; margin: 20px 0;">
       <div style="font-size: 11px; text-transform: uppercase; color: #64748b; font-weight: 800; margin-bottom: 8px;">Message Content:</div>
-      <div style="font-size: 13px; color: #1e293b; line-height: 1.6; white-space: pre-line;">${message}</div>
+      <div style="font-size: 13px; color: #1e293b; line-height: 1.6; white-space: pre-line;">${escapeHtml(message)}</div>
     </div>
 
     <p style="font-size: 12px; color: #64748b;">
@@ -521,7 +463,7 @@ async function sendUserToAdminSupportEmail({
     </p>
 
     <div style="text-align: center;">
-      <a href="${process.env.FRONTEND_URL || 'http://localhost:4200'}/admin/support" class="btn">Open Case in Admin Desk &rarr;</a>
+      <a href="${frontendUrl}/admin/support" class="btn">Open Case in Admin Desk &rarr;</a>
     </div>
   `;
 
@@ -550,30 +492,31 @@ async function sendAdminCustomEmailToUser({
 }) {
   const cleanHeadline = headline || subject;
   const officer = senderOfficerName || 'Obsidian Trust Bancorp Executive Compliance Directorate';
-  const ctaLabel = callToActionLabel || 'Access Client Portal &rarr;';
-  const ctaUrl = callToActionUrl || `${process.env.FRONTEND_URL || 'http://localhost:4200'}/e-banking/overview`;
+  const ctaLabel = callToActionLabel ? escapeHtml(callToActionLabel) : 'Access Client Portal &rarr;';
+  const defaultCta = `${process.env.FRONTEND_URL || 'http://localhost:4200'}/e-banking/overview`;
+  const ctaUrl = safeUrl(callToActionUrl, defaultCta);
 
   const content = `
     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
-      <span class="badge" style="background-color: #003432; color: #5eead4; font-weight: 800;">${badgeText}</span>
+      <span class="badge" style="background-color: #003432; color: #5eead4; font-weight: 800;">${escapeHtml(badgeText)}</span>
       <span style="font-size: 12px; color: #64748b;">${new Date().toUTCString()}</span>
     </div>
 
     <h2 style="font-size: 20px; color: #003432; margin-top: 0; font-weight: 900; line-height: 1.3;">
-      ${cleanHeadline}
+      ${escapeHtml(cleanHeadline)}
     </h2>
 
     <p style="font-size: 14px; color: #334155; margin-bottom: 18px;">
-      Dear <strong>${customerName || 'Valued Client'}</strong>,
+      Dear <strong>${escapeHtml(customerName || 'Valued Client')}</strong>,
     </p>
 
     <div style="font-size: 14px; color: #334155; line-height: 1.7; margin: 20px 0; white-space: pre-line;">
-${bodyText}
+${escapeHtml(bodyText)}
     </div>
 
     <div class="card-box" style="border-left: 4px solid #0BB4D2; background-color: #f0fdfa;">
       <div style="font-size: 11px; text-transform: uppercase; color: #0f766e; font-weight: 800; margin-bottom: 4px;">Institutional Sign-off</div>
-      <div style="font-size: 13px; font-weight: 700; color: #003432;">${officer}</div>
+      <div style="font-size: 13px; font-weight: 700; color: #003432;">${escapeHtml(officer)}</div>
       <div style="font-size: 11px; color: #64748b; margin-top: 2px;">Obsidian Trust Bancorp Plc &bull; Central Banking &amp; Treasury Operations</div>
     </div>
 

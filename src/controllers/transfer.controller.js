@@ -2,6 +2,9 @@ const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
 const pool = require('../config/db');
 const emailService = require('../services/email.service');
+const { generateRef, roundMoney, syncPrimaryWallet, requireUserAccount } = require('../utils/ledger.util');
+
+const VALID_TRANSFER_TYPES = new Set(['LT', 'DT', 'IT']);
 
 // Initiate Domestic, Local, or International Wire Transfer
 async function createTransfer(req, res) {
@@ -13,23 +16,29 @@ async function createTransfer(req, res) {
     });
   }
 
+  const userAccount = requireUserAccount(req, res);
+  if (!userAccount) return;
+
   const conn = await pool.getConnection();
   try {
-    const accountId = req.user.account.id;
+    const accountId = userAccount.id;
     const userId = req.user.id;
 
     const {
-      rname,          // Receiver's Name
-      rbank,          // Receiver's Bank Name
-      iban,           // Bank Address / IBAN
-      accno,          // Receiver's Account Number
-      swift,          // SWIFT / ABA Routing Code
-      type,           // Transaction Type ('DT', 'LT', 'IT')
-      amt,            // Transfer Amount
-      comment,        // Transaction Narration / Memo
-      saveBeneficiary, // Boolean: whether to save beneficiary
-      pin             // Transfer Security PIN
-    } = req.body;
+      rname,
+      rbank,
+      iban,
+      accno,
+      swift,
+      type,
+      amt,
+      comment,
+      saveBeneficiary,
+      pin,
+      cotCode,
+      taxCode,
+      imfCode
+    } = req.body || {};
 
     // Validate Input
     if (!rname || !rbank || !accno || !amt || !type) {
@@ -37,6 +46,15 @@ async function createTransfer(req, res) {
         success: false,
         status: 'VALIDATION_ERROR',
         message: "One (1) or more receiver's fields not completed. Please fill all required fields."
+      });
+    }
+
+    const normalizedType = String(type).trim().toUpperCase();
+    if (!VALID_TRANSFER_TYPES.has(normalizedType)) {
+      return res.status(400).json({
+        success: false,
+        status: 'INVALID_TRANSFER_TYPE',
+        message: 'Transfer type must be LT (Local), DT (Domestic), or IT (International Wire).'
       });
     }
 
@@ -48,7 +66,7 @@ async function createTransfer(req, res) {
       });
     }
 
-    // Verify user Transfer PIN
+    // Verify user Transfer PIN (HTTP 400 on mismatch so JWT 401 interceptor never logs user out)
     const [userRows] = await pool.execute(
       `SELECT pin_hash FROM users WHERE id = ? LIMIT 1`,
       [userId]
@@ -62,16 +80,16 @@ async function createTransfer(req, res) {
       });
     }
 
-    const isPinValid = await bcrypt.compare(pin.toString().trim(), userRows[0].pin_hash);
+    const isPinValid = await bcrypt.compare(String(pin).trim(), userRows[0].pin_hash);
     if (!isPinValid) {
-      return res.status(401).json({
+      return res.status(400).json({
         success: false,
         status: 'INVALID_PIN',
         message: 'Invalid Transfer PIN entered. Please verify your transaction PIN and try again.'
       });
     }
 
-    const transferAmount = parseFloat(amt);
+    const transferAmount = roundMoney(parseFloat(amt));
     if (isNaN(transferAmount) || transferAmount <= 0) {
       return res.status(400).json({
         success: false,
@@ -80,32 +98,28 @@ async function createTransfer(req, res) {
       });
     }
 
-    // Determine Channel and Transfer Fee
     let channel = 'LOCAL_TRANSFER';
-    let fee = 0.0000;
-    if (type === 'DT') {
+    let fee = 0.00;
+    if (normalizedType === 'DT') {
       channel = 'DOMESTIC_TRANSFER';
-      fee = 5.0000;
-    } else if (type === 'IT') {
+      fee = 5.00;
+    } else if (normalizedType === 'IT') {
       channel = 'INTERNATIONAL_WIRE';
-      fee = 25.0000;
-    } else {
-      channel = 'LOCAL_TRANSFER';
-      fee = 0.0000;
+      fee = 25.00;
     }
 
-    const totalDeduction = transferAmount + fee;
+    const totalDeduction = roundMoney(transferAmount + fee);
 
     await conn.beginTransaction();
 
-    // Check Current Balance & Clearance Requirements with FOR UPDATE lock
+    // Check Current Balance, Live Status & Clearance Requirements with FOR UPDATE lock
     const [accRows] = await conn.execute(
       `SELECT available_balance, ledger_balance, currency, status,
               cot_code, tax_code, imf_code,
               COALESCE(cot_required, 0) AS cot_required,
               COALESCE(tax_required, 0) AS tax_required,
               COALESCE(imf_required, 0) AS imf_required
-       FROM accounts 
+       FROM accounts
        WHERE id = ? FOR UPDATE`,
       [accountId]
     );
@@ -121,11 +135,19 @@ async function createTransfer(req, res) {
 
     const account = accRows[0];
 
-    // Enforce administrative clearance codes if toggled on
-    const { cotCode, taxCode, imfCode } = req.body;
+    // Re-check account status inside transaction (prevents TOCTOU against concurrent freeze)
+    if (account.status !== 'ACTIVE') {
+      await conn.rollback();
+      return res.status(403).json({
+        success: false,
+        status: 'ACCOUNT_INACTIVE',
+        message: 'This account is not active. Transfers are disabled.'
+      });
+    }
 
+    // Enforce administrative clearance codes if toggled on
     if (account.cot_required) {
-      if (!cotCode || cotCode.toString().trim().toUpperCase() !== (account.cot_code || '').toString().trim().toUpperCase()) {
+      if (!cotCode || String(cotCode).trim().toUpperCase() !== String(account.cot_code || '').trim().toUpperCase()) {
         await conn.rollback();
         return res.status(400).json({
           success: false,
@@ -136,7 +158,7 @@ async function createTransfer(req, res) {
     }
 
     if (account.tax_required) {
-      if (!taxCode || taxCode.toString().trim().toUpperCase() !== (account.tax_code || '').toString().trim().toUpperCase()) {
+      if (!taxCode || String(taxCode).trim().toUpperCase() !== String(account.tax_code || '').trim().toUpperCase()) {
         await conn.rollback();
         return res.status(400).json({
           success: false,
@@ -147,7 +169,7 @@ async function createTransfer(req, res) {
     }
 
     if (account.imf_required) {
-      if (!imfCode || imfCode.toString().trim().toUpperCase() !== (account.imf_code || '').toString().trim().toUpperCase()) {
+      if (!imfCode || String(imfCode).trim().toUpperCase() !== String(account.imf_code || '').trim().toUpperCase()) {
         await conn.rollback();
         return res.status(400).json({
           success: false,
@@ -167,29 +189,32 @@ async function createTransfer(req, res) {
       });
     }
 
-    // Deduct Funds from Account
-    const newAvailable = currentBalance - totalDeduction;
-    const newLedger = parseFloat(accRows[0].ledger_balance) - totalDeduction;
+    // Deduct Funds from Account & sync primary wallet
+    const newAvailable = roundMoney(currentBalance - totalDeduction);
+    const newLedger = roundMoney(parseFloat(account.ledger_balance) - totalDeduction);
 
     await conn.execute(
-      `UPDATE accounts 
-       SET available_balance = ?, ledger_balance = ? 
+      `UPDATE accounts
+       SET available_balance = ?, ledger_balance = ?
        WHERE id = ?`,
       [newAvailable, newLedger, accountId]
     );
+    await syncPrimaryWallet(conn, accountId);
 
-    // Generate Transaction Reference
-    const today = new Date();
-    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '');
-    const randCode = Math.floor(1000 + Math.random() * 9000);
-    const referenceNumber = `TXN-OTB-${dateStr}-${randCode}`;
+    const referenceNumber = generateRef('TXN-OTB');
     const txnId = uuidv4();
+    const cleanRname = String(rname).trim();
+    const cleanRbank = String(rbank).trim();
+    const cleanAccno = String(accno).trim();
+    const cleanSwift = swift ? String(swift).trim() : null;
+    const cleanIban = iban ? String(iban).trim() : null;
+    const cleanComment = comment ? String(comment).trim() : `Outward ${channel.replace('_', ' ')} to ${cleanRname}`;
 
     // Insert Debit Transaction
     await conn.execute(
       `INSERT INTO transactions (
-        id, account_id, reference_number, transaction_type, channel, 
-        amount, fee, currency, counterparty_name, counterparty_bank, 
+        id, account_id, reference_number, transaction_type, channel,
+        amount, fee, currency, counterparty_name, counterparty_bank,
         counterparty_account, counterparty_swift_routing, narration, status
       ) VALUES (?, ?, ?, 'DEBIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED')`,
       [
@@ -199,12 +224,12 @@ async function createTransfer(req, res) {
         channel,
         transferAmount,
         fee,
-        accRows[0].currency,
-        rname.trim(),
-        rbank.trim(),
-        accno.trim(),
-        swift ? swift.trim() : null,
-        comment ? comment.trim() : `Outward ${channel.replace('_', ' ')} to ${rname}`
+        account.currency,
+        cleanRname,
+        cleanRbank,
+        cleanAccno,
+        cleanSwift,
+        cleanComment
       ]
     );
 
@@ -212,7 +237,7 @@ async function createTransfer(req, res) {
     if (saveBeneficiary) {
       const [existingBen] = await conn.execute(
         `SELECT id FROM beneficiaries WHERE account_id = ? AND account_number = ? LIMIT 1`,
-        [accountId, accno.trim()]
+        [accountId, cleanAccno]
       );
 
       if (existingBen.length === 0) {
@@ -222,11 +247,11 @@ async function createTransfer(req, res) {
           [
             uuidv4(),
             accountId,
-            rname.trim(),
-            rbank.trim(),
-            accno.trim(),
-            swift ? swift.trim() : null,
-            iban ? iban.trim() : null
+            cleanRname,
+            cleanRbank,
+            cleanAccno,
+            cleanSwift,
+            cleanIban
           ]
         );
       }
@@ -240,13 +265,13 @@ async function createTransfer(req, res) {
         uuidv4(),
         userId,
         req.user.clientIp,
-        req.headers['user-agent'] || 'Browser Client',
+        (req.headers['user-agent'] || 'Browser Client').slice(0, 255),
         JSON.stringify({
           referenceNumber,
           channel,
           amount: transferAmount,
           fee,
-          recipient: rname
+          recipient: cleanRname
         })
       ]
     );
@@ -260,10 +285,10 @@ async function createTransfer(req, res) {
         customerName: req.user.fullName || 'Valued Client',
         amount: transferAmount,
         fee,
-        currency: accRows[0].currency,
-        recipientName: rname.trim(),
-        recipientBank: rbank.trim(),
-        recipientAccount: accno.trim(),
+        currency: account.currency,
+        recipientName: cleanRname,
+        recipientBank: cleanRbank,
+        recipientAccount: cleanAccno,
         reference: referenceNumber,
         channel: channel.replace('_', ' '),
         newBalance: newAvailable
@@ -279,14 +304,14 @@ async function createTransfer(req, res) {
         amount: transferAmount.toFixed(2),
         fee: fee.toFixed(2),
         totalDebited: totalDeduction.toFixed(2),
-        currency: accRows[0].currency,
-        recipient: rname,
+        currency: account.currency,
+        recipient: cleanRname,
         remainingBalance: newAvailable.toFixed(2),
         postDate: new Date().toISOString()
       }
     });
   } catch (err) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     console.error('Error in createTransfer:', err);
     return res.status(500).json({
       success: false,
@@ -308,11 +333,14 @@ async function createInternalTransfer(req, res) {
     });
   }
 
+  const userAccount = requireUserAccount(req, res);
+  if (!userAccount) return;
+
   const conn = await pool.getConnection();
   try {
-    const senderAccountId = req.user.account.id;
+    const senderAccountId = userAccount.id;
     const senderUserId = req.user.id;
-    const { recipientIdentifier, amount, narration, pin } = req.body;
+    const { recipientIdentifier, amount, narration, pin, cotCode, taxCode, imfCode } = req.body || {};
 
     if (!recipientIdentifier || !amount) {
       return res.status(400).json({
@@ -330,7 +358,6 @@ async function createInternalTransfer(req, res) {
       });
     }
 
-    // Verify user Transfer PIN
     const [userRows] = await pool.execute(
       `SELECT pin_hash FROM users WHERE id = ? LIMIT 1`,
       [senderUserId]
@@ -344,16 +371,16 @@ async function createInternalTransfer(req, res) {
       });
     }
 
-    const isPinValid = await bcrypt.compare(pin.toString().trim(), userRows[0].pin_hash);
+    const isPinValid = await bcrypt.compare(String(pin).trim(), userRows[0].pin_hash);
     if (!isPinValid) {
-      return res.status(401).json({
+      return res.status(400).json({
         success: false,
         status: 'INVALID_PIN',
         message: 'Invalid Transfer PIN entered. Please verify your transaction PIN and try again.'
       });
     }
 
-    const transferAmount = parseFloat(amount);
+    const transferAmount = roundMoney(parseFloat(amount));
     if (isNaN(transferAmount) || transferAmount <= 0) {
       return res.status(400).json({
         success: false,
@@ -362,56 +389,28 @@ async function createInternalTransfer(req, res) {
       });
     }
 
-    await conn.beginTransaction();
+    const cleanRecipient = String(recipientIdentifier).trim();
 
-    // 1. Lock and check sender account
-    const [senderAccs] = await conn.execute(
-      `SELECT a.id, a.available_balance, a.ledger_balance, a.currency, a.account_number, u.first_name, u.last_name, u.email
+    // Resolve recipient account ID first so we can lock both accounts in canonical ID order (deadlock-free)
+    const [recipLookup] = await conn.execute(
+      `SELECT a.id AS account_id, u.id AS user_id
        FROM accounts a
        JOIN users u ON u.id = a.user_id
-       WHERE a.id = ? FOR UPDATE`,
-      [senderAccountId]
+       WHERE (LOWER(u.email) = LOWER(?) OR a.account_number = ?) AND a.status = 'ACTIVE' AND u.status = 'ACTIVE'
+       LIMIT 1`,
+      [cleanRecipient, cleanRecipient]
     );
 
-    if (!senderAccs || senderAccs.length === 0) {
-      await conn.rollback();
-      return res.status(404).json({ success: false, message: 'Sender account not found.' });
-    }
-
-    const sender = senderAccs[0];
-    const senderBal = parseFloat(sender.available_balance);
-
-    if (senderBal < transferAmount) {
-      await conn.rollback();
-      return res.status(400).json({
-        success: false,
-        status: 'INSUFFICIENT_FUNDS',
-        message: `Insufficient funds. Available: $${senderBal.toFixed(2)}, Required: $${transferAmount.toFixed(2)}.`
-      });
-    }
-
-    // 2. Locate recipient by email or account number
-    const [recipients] = await conn.execute(
-      `SELECT a.id AS account_id, a.available_balance, a.ledger_balance, a.account_number, u.id AS user_id, u.first_name, u.last_name, u.email
-       FROM accounts a
-       JOIN users u ON u.id = a.user_id
-       WHERE (u.email = ? OR a.account_number = ?) AND a.status = 'ACTIVE' FOR UPDATE`,
-      [recipientIdentifier.trim(), recipientIdentifier.trim()]
-    );
-
-    if (!recipients || recipients.length === 0) {
-      await conn.rollback();
+    if (!recipLookup || recipLookup.length === 0) {
       return res.status(404).json({
         success: false,
         status: 'RECIPIENT_NOT_FOUND',
-        message: 'Recipient account or email not found or account is not active.'
+        message: 'Recipient account or email not found, or recipient account is not active.'
       });
     }
 
-    const recipient = recipients[0];
-
-    if (recipient.account_id === senderAccountId || recipient.user_id === senderUserId) {
-      await conn.rollback();
+    const recipientAccountId = recipLookup[0].account_id;
+    if (recipientAccountId === senderAccountId || recipLookup[0].user_id === senderUserId) {
       return res.status(400).json({
         success: false,
         status: 'INVALID_RECIPIENT',
@@ -419,27 +418,108 @@ async function createInternalTransfer(req, res) {
       });
     }
 
-    // 3. Atomically update sender and recipient balances
-    const newSenderBal = senderBal - transferAmount;
-    const newSenderLedger = parseFloat(sender.ledger_balance) - transferAmount;
+    await conn.beginTransaction();
+
+    // Lock both accounts in deterministic canonical order to prevent deadlocks
+    const orderedIds = [senderAccountId, recipientAccountId].sort();
+    const [lockedRows] = await conn.execute(
+      `SELECT a.id AS account_id, a.available_balance, a.ledger_balance, a.currency, a.account_number, a.status AS account_status,
+              a.cot_code, a.tax_code, a.imf_code,
+              COALESCE(a.cot_required, 0) AS cot_required,
+              COALESCE(a.tax_required, 0) AS tax_required,
+              COALESCE(a.imf_required, 0) AS imf_required,
+              u.id AS user_id, u.first_name, u.last_name, u.email, u.status AS user_status
+       FROM accounts a
+       JOIN users u ON u.id = a.user_id
+       WHERE a.id IN (?, ?)
+       ORDER BY a.id ASC
+       FOR UPDATE`,
+      orderedIds
+    );
+
+    const sender = lockedRows.find(r => r.account_id === senderAccountId);
+    const recipient = lockedRows.find(r => r.account_id === recipientAccountId);
+
+    if (!sender || sender.account_status !== 'ACTIVE' || sender.user_status !== 'ACTIVE') {
+      await conn.rollback();
+      return res.status(403).json({ success: false, status: 'ACCOUNT_INACTIVE', message: 'Sender account is not active.' });
+    }
+
+    if (!recipient || recipient.account_status !== 'ACTIVE' || recipient.user_status !== 'ACTIVE') {
+      await conn.rollback();
+      return res.status(404).json({ success: false, status: 'RECIPIENT_NOT_FOUND', message: 'Recipient account is not active.' });
+    }
+
+    // Enforce administrative clearance codes on internal transfers too
+    if (sender.cot_required && (!cotCode || String(cotCode).trim().toUpperCase() !== String(sender.cot_code || '').trim().toUpperCase())) {
+      await conn.rollback();
+      return res.status(400).json({ success: false, status: 'INVALID_COT_CODE', message: 'Cost of Transfer (COT) authorization code is invalid or missing.' });
+    }
+    if (sender.tax_required && (!taxCode || String(taxCode).trim().toUpperCase() !== String(sender.tax_code || '').trim().toUpperCase())) {
+      await conn.rollback();
+      return res.status(400).json({ success: false, status: 'INVALID_TAX_CODE', message: 'Federal Tax Clearance code is invalid or missing.' });
+    }
+    if (sender.imf_required && (!imfCode || String(imfCode).trim().toUpperCase() !== String(sender.imf_code || '').trim().toUpperCase())) {
+      await conn.rollback();
+      return res.status(400).json({ success: false, status: 'INVALID_IMF_CODE', message: 'IMF cross-border protocol code is invalid or missing.' });
+    }
+
+    const senderBal = parseFloat(sender.available_balance);
+    if (senderBal < transferAmount) {
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        status: 'INSUFFICIENT_FUNDS',
+        message: `Insufficient funds. Available: ${sender.currency} ${senderBal.toFixed(2)}, Required: ${sender.currency} ${transferAmount.toFixed(2)}.`
+      });
+    }
+
+    // Handle cross-currency internal transfers via exchange_rates (no 1:1 arbitrary currency conversion!)
+    let recipientCreditAmount = transferAmount;
+    if (sender.currency !== recipient.currency) {
+      const [rateRows] = await conn.execute(
+        `SELECT rate FROM exchange_rates WHERE from_currency = ? AND to_currency = ? LIMIT 1`,
+        [sender.currency, recipient.currency]
+      );
+      if (rateRows.length > 0 && parseFloat(rateRows[0].rate) > 0) {
+        recipientCreditAmount = roundMoney(transferAmount * parseFloat(rateRows[0].rate));
+      } else {
+        const [revRows] = await conn.execute(
+          `SELECT rate FROM exchange_rates WHERE from_currency = ? AND to_currency = ? LIMIT 1`,
+          [recipient.currency, sender.currency]
+        );
+        if (revRows.length > 0 && parseFloat(revRows[0].rate) > 0) {
+          recipientCreditAmount = roundMoney(transferAmount / parseFloat(revRows[0].rate));
+        } else {
+          await conn.rollback();
+          return res.status(400).json({
+            success: false,
+            status: 'CURRENCY_MISMATCH',
+            message: `Cross-currency internal transfer from ${sender.currency} to ${recipient.currency} is not supported (no exchange rate configured).`
+          });
+        }
+      }
+    }
+
+    // Atomically update sender and recipient balances + synchronize both wallets
+    const newSenderBal = roundMoney(senderBal - transferAmount);
+    const newSenderLedger = roundMoney(parseFloat(sender.ledger_balance) - transferAmount);
     await conn.execute(
       `UPDATE accounts SET available_balance = ?, ledger_balance = ? WHERE id = ?`,
       [newSenderBal, newSenderLedger, senderAccountId]
     );
+    await syncPrimaryWallet(conn, senderAccountId);
 
-    const newRecipBal = parseFloat(recipient.available_balance) + transferAmount;
-    const newRecipLedger = parseFloat(recipient.ledger_balance) + transferAmount;
+    const newRecipBal = roundMoney(parseFloat(recipient.available_balance) + recipientCreditAmount);
+    const newRecipLedger = roundMoney(parseFloat(recipient.ledger_balance) + recipientCreditAmount);
     await conn.execute(
       `UPDATE accounts SET available_balance = ?, ledger_balance = ? WHERE id = ?`,
-      [newRecipBal, newRecipLedger, recipient.account_id]
+      [newRecipBal, newRecipLedger, recipientAccountId]
     );
+    await syncPrimaryWallet(conn, recipientAccountId);
 
-    // 4. Generate transaction references and records
-    const today = new Date();
-    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '');
-    const randCode = Math.floor(1000 + Math.random() * 9000);
-    const refDebit = `TXN-INT-D-${dateStr}-${randCode}`;
-    const refCredit = `TXN-INT-C-${dateStr}-${randCode}`;
+    const refDebit = generateRef('TXN-INT-D');
+    const refCredit = generateRef('TXN-INT-C');
 
     const senderFullName = `${sender.first_name} ${sender.last_name}`;
     const recipientFullName = `${recipient.first_name} ${recipient.last_name}`;
@@ -447,21 +527,33 @@ async function createInternalTransfer(req, res) {
     // Sender Debit
     await conn.execute(
       `INSERT INTO transactions (
-        id, account_id, reference_number, transaction_type, channel, 
-        amount, fee, currency, counterparty_name, counterparty_bank, 
+        id, account_id, reference_number, transaction_type, channel,
+        amount, fee, currency, counterparty_name, counterparty_bank,
         counterparty_account, narration, status
-      ) VALUES (?, ?, ?, 'DEBIT', 'LOCAL_TRANSFER', ?, 0, 'USD', ?, 'Obsidian Trust Bancorp Internal', ?, ?, 'COMPLETED')`,
-      [uuidv4(), senderAccountId, refDebit, transferAmount, recipientFullName, recipient.account_number, narration || 'Internal Peer-to-Peer Transfer']
+      ) VALUES (?, ?, ?, 'DEBIT', 'LOCAL_TRANSFER', ?, 0, ?, ?, 'Obsidian Trust Bancorp Internal', ?, ?, 'COMPLETED')`,
+      [uuidv4(), senderAccountId, refDebit, transferAmount, sender.currency, recipientFullName, recipient.account_number, narration || 'Internal Peer-to-Peer Transfer']
     );
 
     // Recipient Credit
     await conn.execute(
       `INSERT INTO transactions (
-        id, account_id, reference_number, transaction_type, channel, 
-        amount, fee, currency, counterparty_name, counterparty_bank, 
+        id, account_id, reference_number, transaction_type, channel,
+        amount, fee, currency, counterparty_name, counterparty_bank,
         counterparty_account, narration, status
-      ) VALUES (?, ?, ?, 'CREDIT', 'LOCAL_TRANSFER', ?, 0, 'USD', ?, 'Obsidian Trust Bancorp Internal', ?, ?, 'COMPLETED')`,
-      [uuidv4(), recipient.account_id, refCredit, transferAmount, senderFullName, sender.account_number, narration || `Internal Transfer from ${senderFullName}`]
+      ) VALUES (?, ?, ?, 'CREDIT', 'LOCAL_TRANSFER', ?, 0, ?, ?, 'Obsidian Trust Bancorp Internal', ?, ?, 'COMPLETED')`,
+      [uuidv4(), recipientAccountId, refCredit, recipientCreditAmount, recipient.currency, senderFullName, sender.account_number, narration || `Internal Transfer from ${senderFullName}`]
+    );
+
+    await conn.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+       VALUES (?, ?, 'INTERNAL_TRANSFER', ?, ?, ?)`,
+      [
+        uuidv4(),
+        senderUserId,
+        req.user.clientIp,
+        (req.headers['user-agent'] || 'Browser Client').slice(0, 255),
+        JSON.stringify({ refDebit, refCredit, amount: transferAmount, currency: sender.currency, recipientAccount: recipient.account_number })
+      ]
     );
 
     await conn.commit();
@@ -469,10 +561,12 @@ async function createInternalTransfer(req, res) {
     return res.status(200).json({
       success: true,
       status: 'SUCCESS',
-      message: `Successfully transferred $${transferAmount.toFixed(2)} to ${recipientFullName}.`,
+      message: `Successfully transferred ${sender.currency} ${transferAmount.toFixed(2)} to ${recipientFullName}.`,
       data: {
         referenceNumber: refDebit,
         amount: transferAmount.toFixed(2),
+        creditedAmount: recipientCreditAmount.toFixed(2),
+        currency: sender.currency,
         recipient: recipientFullName,
         recipientAccount: recipient.account_number,
         remainingBalance: newSenderBal.toFixed(2),
@@ -480,7 +574,7 @@ async function createInternalTransfer(req, res) {
       }
     });
   } catch (err) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     console.error('Error in createInternalTransfer:', err);
     return res.status(500).json({
       success: false,
@@ -495,7 +589,7 @@ async function createInternalTransfer(req, res) {
 // Standalone PIN verification before proceeding to multi-stage clearance
 async function verifyTransferPin(req, res) {
   try {
-    const { pin } = req.body;
+    const { pin } = req.body || {};
     const userId = req.user.id;
 
     if (!pin) {
@@ -519,9 +613,10 @@ async function verifyTransferPin(req, res) {
       });
     }
 
-    const isPinValid = await bcrypt.compare(pin.toString().trim(), users[0].pin_hash);
+    const isPinValid = await bcrypt.compare(String(pin).trim(), users[0].pin_hash);
     if (!isPinValid) {
-      return res.status(401).json({
+      // Return HTTP 400 (not 401) so the client JWT 401 interceptor does not force-logout the user
+      return res.status(400).json({
         success: false,
         status: 'INVALID_PIN',
         message: 'Incorrect Transfer PIN. Please verify your transaction PIN and try again.'

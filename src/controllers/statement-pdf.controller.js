@@ -1,39 +1,69 @@
+const crypto = require('crypto');
 const PDFDocument = require('pdfkit');
 const pool = require('../config/db');
+const { requireUserAccount } = require('../utils/ledger.util');
+const { getJwtSecret } = require('../middleware/auth.middleware');
+
+const CURRENCY_SYMBOLS = { USD: '$', EUR: '€', GBP: '£', NGN: '₦', CNY: '¥' };
 
 async function downloadStatementPdf(req, res) {
   try {
-    const accountId = req.user.account.id;
+    const userAccount = requireUserAccount(req, res);
+    if (!userAccount) return;
+    const accountId = userAccount.id;
     const user = req.user;
+    const { from, to, type, channel, search } = req.query || {};
 
-    // Fetch refreshed account details
-    const [accRows] = await pool.execute(
-      `SELECT * FROM accounts WHERE id = ? LIMIT 1`,
-      [accountId]
-    );
-    const account = accRows[0] || req.user.account;
+    // Fetch refreshed account details & system branding
+    const [accRows] = await pool.execute(`SELECT * FROM accounts WHERE id = ? LIMIT 1`, [accountId]);
+    const account = accRows[0] || userAccount;
+    const sym = CURRENCY_SYMBOLS[account.currency] || `${account.currency} `;
 
-    // Fetch transactions
+    let siteName = 'Obsidian Trust Bancorp Plc';
+    let siteAddress = '12 Bridlesmith Walk, Nottingham, NG1 2HB, United Kingdom';
+    let contactEmail = 'support@obsidiantrustbancorp.com';
+    let phoneNumber = '+44 20 7946 0912';
+    try {
+      const [settingsRows] = await pool.execute(`SELECT site_name, address, contact_email, phone_number FROM system_settings WHERE id = 'main_settings' LIMIT 1`);
+      if (settingsRows[0]) {
+        siteName = settingsRows[0].site_name || siteName;
+        siteAddress = settingsRows[0].address || siteAddress;
+        contactEmail = settingsRows[0].contact_email || contactEmail;
+        phoneNumber = settingsRows[0].phone_number || phoneNumber;
+      }
+    } catch {}
+
+    // Build shared filter WHERE clause so rows AND totals reconcile accurately
+    let whereSql = ` WHERE account_id = ?`;
+    const params = [accountId];
+    if (from) { whereSql += ` AND post_date >= ?`; params.push(`${String(from).trim()} 00:00:00`); }
+    if (to) { whereSql += ` AND post_date <= ?`; params.push(`${String(to).trim()} 23:59:59`); }
+    if (type && type !== 'ALL') { whereSql += ` AND transaction_type = ?`; params.push(String(type).toUpperCase()); }
+    if (channel && channel !== 'ALL') { whereSql += ` AND channel = ?`; params.push(String(channel).toUpperCase()); }
+    if (search && typeof search === 'string' && search.trim()) {
+      whereSql += ` AND (reference_number LIKE ? OR counterparty_name LIKE ? OR narration LIKE ?)`;
+      const s = `%${search.trim()}%`;
+      params.push(s, s, s);
+    }
+
     const [transactions] = await pool.execute(
-      `SELECT * FROM transactions WHERE account_id = ? ORDER BY post_date DESC LIMIT 50`,
-      [accountId]
+      `SELECT * FROM transactions ${whereSql} ORDER BY post_date DESC LIMIT 200`,
+      params
     );
 
-    // Compute metrics
-    const [aggregates] = await pool.execute(
-      `SELECT 
-        COALESCE(SUM(CASE WHEN transaction_type = 'CREDIT' THEN amount ELSE 0 END), 0) AS total_inflow,
-        COALESCE(SUM(CASE WHEN transaction_type = 'DEBIT' THEN amount ELSE 0 END), 0) AS total_outflow
-       FROM transactions WHERE account_id = ?`,
-      [accountId]
-    );
-    const totalInflow = parseFloat(aggregates[0].total_inflow || 0);
-    const totalOutflow = parseFloat(aggregates[0].total_outflow || 0);
+    // Compute totals over the exact rows printed in the statement so table reconciles 100%
+    let totalInflow = 0;
+    let totalOutflow = 0;
+    for (const tx of transactions) {
+      const amt = parseFloat(tx.amount || 0);
+      if (tx.transaction_type === 'CREDIT') totalInflow += amt;
+      else totalOutflow += amt;
+    }
 
     const doc = new PDFDocument({ margin: 40, size: 'A4' });
 
-    // Set response headers for file download
-    const filename = `Obsidian Trust Bancorp_Bank_Statement_${account.account_number}.pdf`;
+    const safeAccNum = String(account.account_number || 'ACCOUNT').replace(/[^A-Za-z0-9_-]/g, '');
+    const filename = `OTB_Bank_Statement_${safeAccNum}.pdf`;
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
 
@@ -41,23 +71,23 @@ async function downloadStatementPdf(req, res) {
 
     // --- 1. HEADER BANNER ---
     doc.rect(40, 40, 515, 60).fill('#003432');
-    
+
     doc.fillColor('#0BB4D2')
-       .fontSize(18)
+       .fontSize(16)
        .font('Helvetica-Bold')
-       .text('OBSIDIANTRUSTBANCORP BANK PLC', 55, 52);
-    
+       .text(siteName.toUpperCase(), 55, 52, { width: 280 });
+
     doc.fillColor('#ffffff')
-       .fontSize(9)
+       .fontSize(8.5)
        .font('Helvetica')
        .text('Institutional Treasury & Commercial Banking Services', 55, 74)
-       .text('Canary Wharf Financial Centre, London E14 5AB | www.obsidiantrustbancorp.com', 55, 86);
+       .text(siteAddress.slice(0, 72), 55, 86);
 
     doc.fillColor('#28a745')
        .fontSize(10)
        .font('Helvetica-Bold')
        .text('DIGITALLY CERTIFIED STATEMENT', 320, 52, { align: 'right', width: 220 });
-    
+
     doc.fillColor('#cbd5e1')
        .fontSize(8)
        .font('Helvetica')
@@ -67,34 +97,31 @@ async function downloadStatementPdf(req, res) {
 
     // --- 2. CUSTOMER & ACCOUNT SUMMARY GRID ---
     const startY = 115;
-    
-    // Customer Info Card
+
     doc.rect(40, startY, 250, 85).fillAndStroke('#f8fafc', '#cbd5e1');
     doc.fillColor('#0f172a').fontSize(9).font('Helvetica-Bold').text('ACCOUNT HOLDER DETAILS', 50, startY + 10);
     doc.fillColor('#334155').fontSize(8).font('Helvetica')
        .text(`Name: ${user.fullName}`, 50, startY + 25)
        .text(`Email: ${user.email}`, 50, startY + 38)
-       .text(`Phone: ${user.phone || '+44 20 7946 0912'}`, 50, startY + 51)
-       .text(`Branch: London Canary Wharf Institutional Desk`, 50, startY + 64);
+       .text(`Phone: ${user.phone || phoneNumber}`, 50, startY + 51)
+       .text(`Country: ${user.country || 'United Kingdom'}`, 50, startY + 64);
 
-    // Account Summary Card
     doc.rect(305, startY, 250, 85).fillAndStroke('#f0f9ff', '#0284c7');
     doc.fillColor('#0369a1').fontSize(9).font('Helvetica-Bold').text('PORTFOLIO BALANCES', 315, startY + 10);
     doc.fillColor('#0f172a').fontSize(8).font('Helvetica')
        .text(`Account Number: ${account.account_number}`, 315, startY + 25)
        .text(`Account Type: ${account.account_type}`, 315, startY + 38)
-       .text(`Available Balance: $${parseFloat(account.available_balance).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${account.currency}`, 315, startY + 51)
-       .text(`Ledger Balance: $${parseFloat(account.ledger_balance).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${account.currency}`, 315, startY + 64);
+       .text(`Available Balance: ${sym}${parseFloat(account.available_balance).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${account.currency}`, 315, startY + 51)
+       .text(`Ledger Balance: ${sym}${parseFloat(account.ledger_balance).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${account.currency}`, 315, startY + 64);
 
-    // Cashflow Inflow/Outflow Strip
     const flowY = startY + 95;
     doc.rect(40, flowY, 515, 25).fillAndStroke('#f1f5f9', '#94a3b8');
     doc.fillColor('#15803d').fontSize(8).font('Helvetica-Bold')
-       .text(`Total Credits (Inflow): +$${totalInflow.toLocaleString('en-US', { minimumFractionDigits: 2 })}`, 50, flowY + 8);
+       .text(`Statement Credits: +${sym}${totalInflow.toLocaleString('en-US', { minimumFractionDigits: 2 })}`, 50, flowY + 8);
     doc.fillColor('#b91c1c').fontSize(8).font('Helvetica-Bold')
-       .text(`Total Debits (Outflow): -$${totalOutflow.toLocaleString('en-US', { minimumFractionDigits: 2 })}`, 220, flowY + 8);
+       .text(`Statement Debits: -${sym}${totalOutflow.toLocaleString('en-US', { minimumFractionDigits: 2 })}`, 220, flowY + 8);
     doc.fillColor('#475569').fontSize(8).font('Helvetica')
-       .text(`Recorded Ledger Postings: ${transactions.length} items`, 410, flowY + 8);
+       .text(`Statement Postings: ${transactions.length} items`, 410, flowY + 8);
 
     // --- 3. TRANSACTION LEDGER TABLE ---
     const tableTop = flowY + 35;
@@ -120,15 +147,16 @@ async function downloadStatementPdf(req, res) {
 
       const dateStr = new Date(tx.post_date).toLocaleDateString('en-GB');
       const isCredit = tx.transaction_type === 'CREDIT';
-      const amountStr = `${isCredit ? '+' : '-'}$${parseFloat(tx.amount).toFixed(2)}`;
+      const txSym = CURRENCY_SYMBOLS[tx.currency] || sym;
+      const amountStr = `${isCredit ? '+' : '-'}${txSym}${parseFloat(tx.amount).toFixed(2)}`;
 
       doc.fillColor('#475569').fontSize(7.5).font('Helvetica').text(dateStr, 45, currentY + 6);
-      doc.fillColor('#0f172a').font('Helvetica-Bold').text(tx.reference_number.slice(0, 14), 105, currentY + 6);
-      
+      doc.fillColor('#0f172a').font('Helvetica-Bold').text(String(tx.reference_number || '').slice(0, 16), 105, currentY + 6);
+
       const desc = `${tx.counterparty_name || 'Bank Clearing'} - ${tx.narration || ''}`.slice(0, 36);
       doc.fillColor('#334155').font('Helvetica').text(desc, 190, currentY + 6);
 
-      doc.fillColor('#64748b').text(tx.channel.replace(/_/g, ' '), 370, currentY + 6);
+      doc.fillColor('#64748b').text(String(tx.channel || '').replace(/_/g, ' '), 370, currentY + 6);
 
       doc.fillColor(isCredit ? '#16a34a' : '#dc2626')
          .font('Helvetica-Bold')
@@ -141,13 +169,20 @@ async function downloadStatementPdf(req, res) {
 
     // --- 4. OFFICIAL COMPLIANCE & VERIFICATION FOOTER ---
     const footerY = 760;
+    const verificationMac = crypto
+      .createHmac('sha256', getJwtSecret())
+      .update(`${account.account_number}:${user.id}:${transactions.length}:${totalInflow.toFixed(2)}:${totalOutflow.toFixed(2)}`)
+      .digest('hex')
+      .slice(0, 24)
+      .toUpperCase();
+
     doc.rect(40, footerY, 515, 45).fillAndStroke('#f8fafc', '#cbd5e1');
     doc.fillColor('#0f172a').fontSize(7.5).font('Helvetica-Bold')
        .text('OFFICIAL VERIFICATION NOTICE & REGULATORY COMPLIANCE', 48, footerY + 6);
     doc.fillColor('#64748b').fontSize(6.5).font('Helvetica')
-       .text('This document constitutes a certified account ledger statement generated by Obsidian Trust Bancorp Core Banking Engine.', 48, footerY + 18)
-       .text('For queries regarding transaction references or audit verification, contact treasury@obsidiantrustbancorp.com or telephone +44 20 7946 0912.', 48, footerY + 28)
-       .text(`Security Hash: ${Buffer.from(account.account_number + user.id).toString('base64')} | Auth Code: VA-VERIFIED-2026`, 48, footerY + 36);
+       .text(`This document constitutes a certified account ledger statement generated by ${siteName} Core Banking Engine.`, 48, footerY + 18)
+       .text(`For queries regarding transaction references or audit verification, contact ${contactEmail} or telephone ${phoneNumber}.`, 48, footerY + 28)
+       .text(`HMAC Verification Digest: ${verificationMac} | Auth Code: OTB-VERIFIED-${new Date().getFullYear()}`, 48, footerY + 36);
 
     doc.end();
   } catch (err) {

@@ -1,16 +1,33 @@
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
 const pool = require('../config/db');
-const { getClientIp } = require('../middleware/auth.middleware');
+const {
+  getClientIp,
+  getJwtSecret,
+  getPreAuthSecret,
+  consumePreAuthToken,
+  recordPreAuthFailure
+} = require('../middleware/auth.middleware');
 const emailService = require('../services/email.service');
+
+const VALID_GENDERS = new Set(['Male', 'Female', 'Other']);
+const VALID_ACCOUNT_TYPES = new Set([
+  'Savings Account',
+  'Current Account',
+  'Checking Account',
+  'Fixed Deposit Account',
+  'Off Shore Account'
+]);
+const VALID_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'NGN', 'CNY']);
 
 // Stage 1 Login: Email & Password verification
 async function loginStage1(req, res) {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
 
-    if (!email || !password) {
+    if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
       return res.status(400).json({
         success: false,
         status: 'REQUIRED_FIELD',
@@ -19,7 +36,7 @@ async function loginStage1(req, res) {
     }
 
     const [rows] = await pool.execute(
-      `SELECT id, role, first_name, last_name, email, password_hash, status 
+      `SELECT id, role, first_name, last_name, email, password_hash, status
        FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1`,
       [email.trim()]
     );
@@ -34,16 +51,7 @@ async function loginStage1(req, res) {
 
     const user = rows[0];
 
-    // Check Account Status - Suspended accounts are completely blocked from logging in
-    if (user.status === 'SUSPENDED') {
-      return res.status(403).json({
-        success: false,
-        status: 'SUSPENDED',
-        message: 'Your account has been suspended. Please contact customer support.'
-      });
-    }
-
-    // Verify Password Hash
+    // Verify Password Hash BEFORE checking status to prevent account enumeration
     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
     if (!isPasswordValid) {
       return res.status(401).json({
@@ -53,10 +61,19 @@ async function loginStage1(req, res) {
       });
     }
 
-    // Generate Stage 1 Pre-Auth Token (10 Minutes)
+    // Check Account Status - Suspended accounts are completely blocked from logging in
+    if (user.status === 'SUSPENDED') {
+      return res.status(403).json({
+        success: false,
+        status: 'SUSPENDED',
+        message: 'Your account has been suspended. Please contact customer support.'
+      });
+    }
+
+    // Generate Stage 1 Pre-Auth Token (10 Minutes, single-use JTI)
     const preAuthToken = jwt.sign(
-      { userId: user.id, email: user.email },
-      process.env.JWT_PREAUTH_SECRET || 'otb_plc_stage1_preauth_token_key_2026_temporary',
+      { userId: user.id, email: user.email, tokenType: 'preauth', jti: uuidv4() },
+      getPreAuthSecret(),
       { expiresIn: process.env.JWT_PREAUTH_EXPIRES_IN || '10m' }
     );
 
@@ -86,7 +103,7 @@ async function loginStage1(req, res) {
 // Stage 2 Login: PIN verification & Full JWT session generation
 async function verifyPinStage2(req, res) {
   try {
-    const { pin } = req.body;
+    const { pin } = req.body || {};
     const user = req.preAuthUser;
     const clientIp = req.clientIp || getClientIp(req);
 
@@ -101,6 +118,7 @@ async function verifyPinStage2(req, res) {
     // Verify PIN against secure hash
     const isPinValid = await bcrypt.compare(pin.toString().trim(), user.pin_hash);
     if (!isPinValid) {
+      recordPreAuthFailure(req.preAuthJti);
       return res.status(401).json({
         success: false,
         status: 'INVALID_PIN',
@@ -108,10 +126,13 @@ async function verifyPinStage2(req, res) {
       });
     }
 
+    // Consume single-use pre-auth token so it cannot be replayed
+    consumePreAuthToken(req.preAuthJti);
+
     // Generate Full Session JWT (24 Hours)
     const token = jwt.sign(
-      { userId: user.id },
-      process.env.JWT_SECRET || 'otb_plc_prod_jwt_secret_key_obsidian_trust_bank_2026_super_secure',
+      { userId: user.id, role: user.role || 'CUSTOMER', tokenType: 'session' },
+      getJwtSecret(),
       { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
     );
 
@@ -129,14 +150,21 @@ async function verifyPinStage2(req, res) {
         uuidv4(),
         user.id,
         clientIp,
-        req.headers['user-agent'] || 'Browser Client',
+        (req.headers['user-agent'] || 'Browser Client').slice(0, 255),
         JSON.stringify({ method: '2_STAGE_PIN_VERIFIED' })
       ]
     );
 
-    // Fetch primary account info
+    // Fetch primary account info (NEVER expose secret cot_code/tax_code/imf_code)
     const [accounts] = await pool.execute(
-      `SELECT id, account_number, account_type, currency, available_balance, ledger_balance, savings_balance, bonus_balance, investment_earnings, cot_code, tax_code, imf_code, cot_required, tax_required, imf_required, status 
+      `SELECT id, account_number, account_type, currency, available_balance, ledger_balance,
+              COALESCE(savings_balance, 0) AS savings_balance,
+              COALESCE(bonus_balance, 0) AS bonus_balance,
+              COALESCE(investment_earnings, 0) AS investment_earnings,
+              COALESCE(cot_required, 0) AS cot_required,
+              COALESCE(tax_required, 0) AS tax_required,
+              COALESCE(imf_required, 0) AS imf_required,
+              status
        FROM accounts WHERE user_id = ? LIMIT 1`,
       [user.id]
     );
@@ -178,9 +206,6 @@ async function verifyPinStage2(req, res) {
         savingsBalance: parseFloat(accounts[0].savings_balance || 0).toFixed(2),
         bonusBalance: parseFloat(accounts[0].bonus_balance || 0).toFixed(2),
         investmentEarnings: parseFloat(accounts[0].investment_earnings || 0).toFixed(2),
-        cotCode: accounts[0].cot_code || 'COT-7749',
-        taxCode: accounts[0].tax_code || 'TAX-8821',
-        imfCode: accounts[0].imf_code || 'IMF-9904',
         cotRequired: !!accounts[0].cot_required,
         taxRequired: !!accounts[0].tax_required,
         imfRequired: !!accounts[0].imf_required,
@@ -216,10 +241,11 @@ async function register(req, res) {
       city,
       state,
       zipCode,
+      country,
       accountType,
       currency,
       kycPhotoUrl
-    } = req.body;
+    } = req.body || {};
 
     // Validate Required Inputs
     if (!firstName || !lastName || !email || !phone || !password || !pin || !dateOfBirth || !address) {
@@ -227,6 +253,23 @@ async function register(req, res) {
         success: false,
         status: 'VALIDATION_ERROR',
         message: 'All personal, residential, and security credentials are required.'
+      });
+    }
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (typeof email !== 'string' || !emailRegex.test(email.trim())) {
+      return res.status(400).json({
+        success: false,
+        status: 'VALIDATION_ERROR',
+        message: 'Please provide a valid email address.'
+      });
+    }
+
+    if (typeof password !== 'string' || password.length < 6) {
+      return res.status(400).json({
+        success: false,
+        status: 'PASSWORD_TOO_SHORT',
+        message: 'Password must be at least 6 characters long.'
       });
     }
 
@@ -238,13 +281,37 @@ async function register(req, res) {
       });
     }
 
-    if (pin.toString() !== confirmPin.toString()) {
+    const pinStr = String(pin).trim();
+    const confirmPinStr = confirmPin !== undefined && confirmPin !== null ? String(confirmPin).trim() : '';
+    if (!/^\d{4,6}$/.test(pinStr)) {
+      return res.status(400).json({
+        success: false,
+        status: 'INVALID_PIN_FORMAT',
+        message: 'Account PIN must be a 4 to 6 digit numeric code.'
+      });
+    }
+
+    if (pinStr !== confirmPinStr) {
       return res.status(400).json({
         success: false,
         status: 'PIN_MISMATCH',
         message: 'Account Pin confirmation does not match.'
       });
     }
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateOfBirth))) {
+      return res.status(400).json({
+        success: false,
+        status: 'VALIDATION_ERROR',
+        message: 'Date of birth must be in YYYY-MM-DD format.'
+      });
+    }
+
+    const safeGender = VALID_GENDERS.has(gender) ? gender : 'Other';
+    const safeAccountType = VALID_ACCOUNT_TYPES.has(accountType) ? accountType : 'Savings Account';
+    const safeCurrency = VALID_CURRENCIES.has(String(currency || 'USD').toUpperCase())
+      ? String(currency || 'USD').toUpperCase()
+      : 'USD';
 
     // Check if email already registered
     const [existing] = await conn.execute(
@@ -268,53 +335,61 @@ async function register(req, res) {
 
     // Hash Password and PIN
     const passwordHash = await bcrypt.hash(password, 10);
-    const pinHash = await bcrypt.hash(pin.toString(), 10);
+    const pinHash = await bcrypt.hash(pinStr, 10);
 
-    // Generate unique 10-digit Account Number
-    const randomSuffix = Math.floor(1000000000 + Math.random() * 9000000000);
+    // Generate cryptographically random 10-digit Account Number
+    const randomSuffix = crypto.randomInt(1000000000, 9999999999);
     const accountNumber = `OTB-${randomSuffix}`;
 
     // 1. Insert User
     await conn.execute(
       `INSERT INTO users (
-        id, first_name, last_name, email, password_hash, pin_hash, phone, 
-        date_of_birth, gender, address, city, state, zip_code, kyc_photo_url, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE')`,
+        id, first_name, last_name, email, password_hash, pin_hash, phone,
+        date_of_birth, gender, address, city, state, zip_code, country, kyc_photo_url, kyc_status, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'ACTIVE')`,
       [
         userId,
-        firstName.trim(),
-        lastName.trim(),
+        String(firstName).trim(),
+        String(lastName).trim(),
         email.trim().toLowerCase(),
         passwordHash,
         pinHash,
-        phone.trim(),
-        dateOfBirth,
-        gender || 'Male',
-        address.trim(),
-        city || '',
-        state || '',
-        zipCode || '',
-        kycPhotoUrl || null
+        String(phone).trim(),
+        String(dateOfBirth),
+        safeGender,
+        String(address).trim(),
+        typeof city === 'string' ? city.trim() : '',
+        typeof state === 'string' ? state.trim() : '',
+        typeof zipCode === 'string' ? zipCode.trim() : '',
+        typeof country === 'string' && country.trim() ? country.trim() : 'United Kingdom',
+        typeof kycPhotoUrl === 'string' && kycPhotoUrl.trim() ? kycPhotoUrl.trim() : null
       ]
     );
 
-    // 2. Insert Primary Account (Default zero initial balance)
+    // 2. Insert Primary Account (Strict $0.00 initial balances across all buckets)
     await conn.execute(
       `INSERT INTO accounts (
-        id, user_id, account_number, account_type, currency, 
-        available_balance, ledger_balance, status
-      ) VALUES (?, ?, ?, ?, ?, 0.0000, 0.0000, 'ACTIVE')`,
+        id, user_id, account_number, account_type, currency,
+        available_balance, ledger_balance, savings_balance, bonus_balance, investment_earnings, status
+      ) VALUES (?, ?, ?, ?, ?, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 'ACTIVE')`,
       [
         accountId,
         userId,
         accountNumber,
-        accountType || 'Savings Account',
-        currency || 'USD'
+        safeAccountType,
+        safeCurrency
       ]
     );
 
+    // 2b. Provision synchronized primary currency wallet at 0.0000
+    await conn.execute(
+      `INSERT IGNORE INTO wallets (id, user_id, account_id, currency, balance)
+       VALUES (?, ?, ?, ?, 0.0000)`,
+      [uuidv4(), userId, accountId, safeCurrency]
+    );
+
     // 3. Provision Default Masked Visa Debit Card
-    const cardLastFour = Math.floor(1000 + Math.random() * 9000);
+    const cardLastFour = crypto.randomInt(1000, 9999);
     await conn.execute(
       `INSERT INTO cards (
         id, account_id, card_number_masked, card_holder_name, expiry_date, card_type, brand, status
@@ -323,11 +398,11 @@ async function register(req, res) {
         cardId,
         accountId,
         `4111 •••• •••• ${cardLastFour}`,
-        `${firstName.toUpperCase()} ${lastName.toUpperCase()}`
+        `${String(firstName).trim().toUpperCase()} ${String(lastName).trim().toUpperCase()}`
       ]
     );
 
-    // 5. Log Audit Event
+    // 4. Log Audit Event
     await conn.execute(
       `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
        VALUES (?, ?, 'ACCOUNT_OPENED', ?, ?, ?)`,
@@ -335,8 +410,8 @@ async function register(req, res) {
         uuidv4(),
         userId,
         getClientIp(req),
-        req.headers['user-agent'] || 'Browser Client',
-        JSON.stringify({ accountNumber, accountType, currency: currency || 'USD' })
+        (req.headers['user-agent'] || 'Browser Client').slice(0, 255),
+        JSON.stringify({ accountNumber, accountType: safeAccountType, currency: safeCurrency })
       ]
     );
 
@@ -347,11 +422,11 @@ async function register(req, res) {
       status: 'SUCCESS',
       message: 'Your Obsidian Trust Bancorp account has been successfully provisioned.',
       accountNumber,
-      currency: currency || 'USD',
-      initialBalance: initialWelcomeDeposit
+      currency: safeCurrency,
+      initialBalance: '0.00'
     });
   } catch (err) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     console.error('Error in registration:', err);
     return res.status(500).json({
       success: false,
@@ -383,10 +458,10 @@ async function getMe(req, res) {
 // Dedicated Admin Login: Single-stage authentication restricted to administrative officers
 async function adminLogin(req, res) {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
     const clientIp = req.clientIp || getClientIp(req);
 
-    if (!email || !password) {
+    if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
       return res.status(400).json({
         success: false,
         status: 'REQUIRED_FIELD',
@@ -395,7 +470,7 @@ async function adminLogin(req, res) {
     }
 
     const [rows] = await pool.execute(
-      `SELECT id, role, first_name, last_name, email, password_hash, status 
+      `SELECT id, role, first_name, last_name, email, password_hash, status
        FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1`,
       [email.trim()]
     );
@@ -409,6 +484,16 @@ async function adminLogin(req, res) {
     }
 
     const user = rows[0];
+
+    // Verify password BEFORE checking role/status to prevent admin account enumeration
+    const isPasswordValid = await bcrypt.compare(password, user.password_hash);
+    if (!isPasswordValid) {
+      return res.status(401).json({
+        success: false,
+        status: 'INVALID_CREDENTIALS',
+        message: 'Invalid administrative credentials.'
+      });
+    }
 
     // Enforce administrative role
     if (user.role !== 'ADMIN') {
@@ -427,19 +512,10 @@ async function adminLogin(req, res) {
       });
     }
 
-    const isPasswordValid = await bcrypt.compare(password, user.password_hash);
-    if (!isPasswordValid) {
-      return res.status(401).json({
-        success: false,
-        status: 'INVALID_CREDENTIALS',
-        message: 'Invalid administrative credentials.'
-      });
-    }
-
     // Generate Direct Admin Session JWT (24 Hours)
     const token = jwt.sign(
-      { userId: user.id, role: 'ADMIN' },
-      process.env.JWT_SECRET || 'otb_plc_prod_jwt_secret_key_obsidian_trust_bank_2026_super_secure',
+      { userId: user.id, role: 'ADMIN', tokenType: 'session' },
+      getJwtSecret(),
       { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
     );
 
@@ -457,7 +533,7 @@ async function adminLogin(req, res) {
         uuidv4(),
         user.id,
         clientIp,
-        req.headers['user-agent'] || 'Browser Client',
+        (req.headers['user-agent'] || 'Browser Client').slice(0, 255),
         JSON.stringify({ method: 'DIRECT_ADMIN_AUTH' })
       ]
     );
@@ -493,10 +569,11 @@ async function adminLogin(req, res) {
 async function updateProfile(req, res) {
   try {
     const userId = req.user.id;
-    const { phone, address, city, state, zipCode, country, kycPhotoUrl } = req.body;
+    const { phone, address, city, state, zipCode, country, kycPhotoUrl } = req.body || {};
+    const safeTrim = (v) => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
 
     await pool.execute(
-      `UPDATE users 
+      `UPDATE users
        SET phone = COALESCE(?, phone),
            address = COALESCE(?, address),
            city = COALESCE(?, city),
@@ -506,28 +583,57 @@ async function updateProfile(req, res) {
            kyc_photo_url = COALESCE(?, kyc_photo_url)
        WHERE id = ?`,
       [
-        phone !== undefined ? phone.trim() : null,
-        address !== undefined ? address.trim() : null,
-        city !== undefined ? city.trim() : null,
-        state !== undefined ? state.trim() : null,
-        zipCode !== undefined ? zipCode.trim() : null,
-        country !== undefined ? country.trim() : null,
-        kycPhotoUrl !== undefined ? kycPhotoUrl.trim() : null,
+        safeTrim(phone),
+        safeTrim(address),
+        safeTrim(city),
+        safeTrim(state),
+        safeTrim(zipCode),
+        safeTrim(country),
+        safeTrim(kycPhotoUrl),
         userId
       ]
     );
 
-    // Fetch refreshed user record
+    await pool.execute(
+      `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+       VALUES (?, ?, 'PROFILE_UPDATED', ?, ?, ?)`,
+      [
+        uuidv4(),
+        userId,
+        req.user.clientIp,
+        (req.headers['user-agent'] || 'Browser Client').slice(0, 255),
+        JSON.stringify({ updatedFields: Object.keys(req.body || {}) })
+      ]
+    );
+
+    // Fetch refreshed user record and return camelCase matching /auth/me
     const [rows] = await pool.execute(
-      `SELECT id, role, first_name, last_name, email, phone, address, city, state, zip_code, country, kyc_photo_url, status
+      `SELECT id, role, first_name, last_name, email, phone, address, city, state, zip_code, country, kyc_photo_url, kyc_status, status
        FROM users WHERE id = ? LIMIT 1`,
       [userId]
     );
 
+    const u = rows[0];
     return res.status(200).json({
       success: true,
       message: 'Profile information updated successfully.',
-      user: rows[0] || null
+      user: u ? {
+        id: u.id,
+        role: u.role || 'CUSTOMER',
+        status: u.status,
+        kycStatus: u.kyc_status || 'PENDING',
+        firstName: u.first_name,
+        lastName: u.last_name,
+        fullName: `${u.first_name} ${u.last_name}`,
+        email: u.email,
+        phone: u.phone,
+        address: u.address,
+        city: u.city,
+        state: u.state,
+        zipCode: u.zip_code,
+        country: u.country || 'United Kingdom',
+        kycPhotoUrl: u.kyc_photo_url
+      } : null
     });
   } catch (err) {
     console.error('Error in updateProfile:', err);

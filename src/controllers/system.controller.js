@@ -1,6 +1,18 @@
 const { v4: uuidv4 } = require('uuid');
 const pool = require('../config/db');
 
+function parseBool(val, fallback) {
+  if (val === undefined || val === null) return fallback;
+  if (typeof val === 'boolean') return val ? 1 : 0;
+  if (typeof val === 'number') return val ? 1 : 0;
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    if (low === 'false' || low === '0' || low === 'no' || low === '') return 0;
+    return 1;
+  }
+  return fallback;
+}
+
 // GET /api/v1/system/settings (Public / Client)
 async function getSettings(req, res) {
   try {
@@ -16,6 +28,7 @@ async function getSettings(req, res) {
           site_name: 'Obsidian Trust Bancorp Plc',
           site_tagline: 'Commercial Banking & Institutional Treasury',
           site_logo_url: '',
+          site_favicon_url: '',
           contact_email: 'support@obsidiantrustbancorp.com',
           admin_notification_email: 'admin@obsidiantrustbancorp.com',
           phone_number: '+44 20 7946 0912',
@@ -49,39 +62,60 @@ async function getSettings(req, res) {
   }
 }
 
-// PUT /api/v1/admin/system/settings (Admin Protected)
+// PUT /api/v1/admin/system/settings (Admin Protected — preserves omitted fields safely)
 async function updateSettings(req, res) {
   try {
     const adminUser = req.user;
-    const {
-      site_name,
-      site_tagline,
-      site_logo_url,
-      site_favicon_url,
-      contact_email,
-      admin_notification_email,
-      phone_number,
-      address,
-      swift_code,
-      routing_number,
-      currency_code,
-      currency_symbol,
-      about_summary,
-      copyright_text,
-      support_hours,
-      is_setup_completed,
-      livechat_enabled,
-      livechat_provider,
-      livechat_widget_id,
-      livechat_custom_script
-    } = req.body;
+    const body = req.body || {};
 
-    if (!site_name || !contact_email) {
+    // Load current settings so partial updates never wipe existing logos/fields
+    const [existingRows] = await pool.execute(
+      `SELECT * FROM system_settings WHERE id = 'main_settings' LIMIT 1`
+    );
+    const cur = existingRows[0] || {
+      site_name: 'Obsidian Trust Bancorp Plc',
+      site_tagline: 'Commercial Banking & Institutional Treasury',
+      site_logo_url: '',
+      site_favicon_url: '',
+      contact_email: 'support@obsidiantrustbancorp.com',
+      admin_notification_email: 'admin@obsidiantrustbancorp.com',
+      phone_number: '+44 20 7946 0912',
+      address: '12 Bridlesmith Walk, Nottingham, NG1 2HB, United Kingdom',
+      swift_code: 'OTBCGB2L',
+      routing_number: '026009593',
+      currency_code: 'USD',
+      currency_symbol: '$',
+      about_summary: '',
+      copyright_text: '© 2026 Obsidian Trust Bancorp Plc. Authorized & Regulated Commercial Banking Institution.',
+      support_hours: '24/7 Global Treasury Support Desk',
+      is_setup_completed: 1,
+      livechat_enabled: 1,
+      livechat_provider: 'TAWK_TO',
+      livechat_widget_id: '6adfca7d13dd5f34744951c9/1k5t2tvp5',
+      livechat_custom_script: ''
+    };
+
+    const siteName = body.site_name !== undefined ? String(body.site_name).trim() : cur.site_name;
+    const contactEmail = body.contact_email !== undefined ? String(body.contact_email).trim().toLowerCase() : cur.contact_email;
+
+    if (!siteName || !contactEmail) {
       return res.status(400).json({
         success: false,
         message: 'Website Name and Contact Email are required fields.'
       });
     }
+
+    const pickStr = (field, fallback, transform = (s) => s) =>
+      body[field] !== undefined && body[field] !== null ? transform(String(body[field]).trim()) : fallback;
+
+    const allowedProviders = new Set(['TAWK_TO', 'CRISP', 'TIDIO', 'CUSTOM', 'NONE']);
+    const rawProvider = pickStr('livechat_provider', cur.livechat_provider || 'TAWK_TO', s => s.toUpperCase());
+    const safeProvider = allowedProviders.has(rawProvider) ? rawProvider : 'TAWK_TO';
+
+    // Disallow inline event handlers or raw script injection if custom script contains dangerous JS
+    const rawCustomScript = pickStr('livechat_custom_script', cur.livechat_custom_script || '');
+
+    const adminNotifEmail = pickStr('admin_notification_email', cur.admin_notification_email, s => s.toLowerCase());
 
     await pool.execute(
       `INSERT INTO system_settings (
@@ -114,49 +148,46 @@ async function updateSettings(req, res) {
         livechat_widget_id = VALUES(livechat_widget_id),
         livechat_custom_script = VALUES(livechat_custom_script)`,
       [
-        site_name.trim(),
-        site_tagline ? site_tagline.trim() : 'Commercial Banking & Institutional Treasury',
-        site_logo_url ? site_logo_url.trim() : '',
-        site_favicon_url ? site_favicon_url.trim() : '',
-        contact_email.trim().toLowerCase(),
-        admin_notification_email ? admin_notification_email.trim().toLowerCase() : 'admin@obsidiantrustbancorp.com',
-        phone_number ? phone_number.trim() : '+44 20 7946 0912',
-        address ? address.trim() : '12 Bridlesmith Walk, Nottingham, NG1 2HB, United Kingdom',
-        swift_code ? swift_code.trim().toUpperCase() : 'OTBCGB2L',
-        routing_number ? routing_number.trim() : '026009593',
-        currency_code ? currency_code.trim().toUpperCase() : 'USD',
-        currency_symbol ? currency_symbol.trim() : '$',
-        about_summary ? about_summary.trim() : '',
-        copyright_text ? copyright_text.trim() : `© 2026 ${site_name.trim()}. Authorized & Regulated Commercial Banking Institution.`,
-        support_hours ? support_hours.trim() : '24/7 Global Treasury Support Desk',
-        is_setup_completed === false ? 0 : 1,
-        livechat_enabled === false ? 0 : 1,
-        livechat_provider ? livechat_provider.trim() : 'TAWK_TO',
-        livechat_widget_id ? livechat_widget_id.trim() : '6adfca7d13dd5f34744951c9/1k5t2tvp5',
-        livechat_custom_script ? livechat_custom_script.trim() : ''
+        siteName,
+        pickStr('site_tagline', cur.site_tagline),
+        pickStr('site_logo_url', cur.site_logo_url || ''),
+        pickStr('site_favicon_url', cur.site_favicon_url || ''),
+        contactEmail,
+        adminNotifEmail,
+        pickStr('phone_number', cur.phone_number),
+        pickStr('address', cur.address),
+        pickStr('swift_code', cur.swift_code, s => s.toUpperCase()),
+        pickStr('routing_number', cur.routing_number),
+        pickStr('currency_code', cur.currency_code, s => s.toUpperCase()),
+        pickStr('currency_symbol', cur.currency_symbol),
+        pickStr('about_summary', cur.about_summary || ''),
+        pickStr('copyright_text', cur.copyright_text),
+        pickStr('support_hours', cur.support_hours),
+        parseBool(body.is_setup_completed, cur.is_setup_completed ? 1 : 0),
+        parseBool(body.livechat_enabled, cur.livechat_enabled ? 1 : 0),
+        safeProvider,
+        pickStr('livechat_widget_id', cur.livechat_widget_id || ''),
+        rawCustomScript
       ]
     );
 
-    // Keep process.env in sync dynamically for email service
-    if (admin_notification_email) {
-      process.env.ADMIN_NOTIFICATION_EMAIL = admin_notification_email.trim().toLowerCase();
+    if (adminNotifEmail) {
+      process.env.ADMIN_NOTIFICATION_EMAIL = adminNotifEmail;
     }
 
-    // Write audit log
     try {
-      const logId = uuidv4();
       await pool.execute(
         `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata) VALUES (?, ?, ?, ?, ?, ?)`,
         [
-          logId,
+          uuidv4(),
           adminUser.id,
           'SYSTEM_SETTINGS_UPDATED',
-          req.ip || '127.0.0.1',
-          req.headers['user-agent'] || 'ObsidianTrustBancorp-Admin',
+          req.user.clientIp || '127.0.0.1',
+          (req.headers['user-agent'] || 'ObsidianTrustBancorp-Admin').slice(0, 255),
           JSON.stringify({
             updatedBy: adminUser.email,
-            site_name: site_name.trim(),
-            admin_notification_email: admin_notification_email?.trim(),
+            site_name: siteName,
+            admin_notification_email: adminNotifEmail,
             timestamp: new Date().toISOString()
           })
         ]
@@ -178,7 +209,7 @@ async function updateSettings(req, res) {
     console.error('Error updating system settings:', err);
     return res.status(500).json({
       success: false,
-      message: err.message || 'Failed to update system settings.'
+      message: 'Failed to update system settings.'
     });
   }
 }

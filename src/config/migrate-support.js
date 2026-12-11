@@ -35,10 +35,16 @@ async function initSupportTables() {
   `);
 
   console.log('✅ Support tables verified/created successfully!');
-  process.exit(0);
+  return true;
 }
 
-initSupportTables().catch(err => {
-  console.error('❌ Migration Error:', err);
-  process.exit(1);
-});
+module.exports = { initSupportTables };
+
+if (require.main === module) {
+  initSupportTables()
+    .then(() => process.exit(0))
+    .catch(err => {
+      console.error('❌ Migration Error:', err);
+      process.exit(1);
+    });
+}

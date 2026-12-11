@@ -28,16 +28,19 @@ function formatDate(dateStr) {
  * Gather rich context for the logged-in user and bank settings
  */
 async function getChatbotContext(userId) {
-  // 1. Fetch User & Primary Account details
+  // 1. Fetch User & Primary Account details (LEFT JOIN supports account-less admins; NEVER load secret COT/TAX/IMF codes)
   const [accountRows] = await pool.execute(`
-    SELECT a.id, a.account_number, a.account_type, a.currency, 
-           a.available_balance, a.ledger_balance, a.savings_balance, 
-           a.bonus_balance, a.investment_earnings, a.cot_code, 
-           a.tax_code, a.imf_code, a.status,
+    SELECT a.id, a.account_number, a.account_type, a.currency,
+           a.available_balance, a.ledger_balance, a.savings_balance,
+           a.bonus_balance, a.investment_earnings,
+           COALESCE(a.cot_required, 0) AS cot_required,
+           COALESCE(a.tax_required, 0) AS tax_required,
+           COALESCE(a.imf_required, 0) AS imf_required,
+           a.status,
            u.first_name, u.last_name, u.email, u.phone, u.kyc_status, u.role
-    FROM accounts a
-    JOIN users u ON u.id = a.user_id
-    WHERE a.user_id = ?
+    FROM users u
+    LEFT JOIN accounts a ON a.user_id = u.id
+    WHERE u.id = ?
     LIMIT 1
   `, [userId]);
 
@@ -131,27 +134,23 @@ async function callGenerativeLLM(query, ctx) {
   const { user, settings, recentTx, cardCount, loanCount } = ctx;
   const currency = user.currency || settings.currency_code || 'USD';
 
-  const systemPrompt = `You are "VaultBot AI", the elite, sovereign AI Banking Concierge & Financial Assistant for ${settings.site_name}.
+  const systemPrompt = `You are "Obsidian AI Concierge", the institutional AI Banking Assistant for ${settings.site_name}.
 You represent a premier British commercial banking and institutional treasury institution headquartered at ${settings.address}.
 Your tone is sophisticated, polite, authoritative, highly knowledgeable, and welcoming. You speak in concise, executive English with clear formatting (bullet points, bold text).
-Never mention cryptocurrency or unofficial fintech slang; adhere strictly to commercial banking, treasury, SWIFT clearing, and financial regulations.
+Never disclose sensitive credentials or clearance codes; direct customers to the compliance desk for COT, IMF, or Tax clearance codes.
 
 CURRENT CLIENT CONTEXT:
-- Client Name: ${user.first_name || 'Client'} ${user.last_name || ''}
-- Role: ${user.role || 'USER'}
-- Account Number: #${user.account_number || 'Pending Provision'}
+- Client First Name: ${user.first_name || 'Client'}
+- Role: ${user.role || 'CUSTOMER'}
 - Account Type: ${user.account_type || 'Commercial Checking'}
 - Available Balance: ${formatMoney(user.available_balance, currency)}
 - Ledger Balance: ${formatMoney(user.ledger_balance, currency)}
 - Savings Balance: ${formatMoney(user.savings_balance, currency)}
 - Investment Earnings: ${formatMoney(user.investment_earnings, currency)}
-- COT Clearance Code: ${user.cot_code || 'COT-7749'}
-- IMF Clearance Code: ${user.imf_code || 'IMF-9904'}
-- Tax Clearance Code: ${user.tax_code || 'TAX-8821'}
-- KYC Status: ${user.kyc_status || 'VERIFIED'}
+- KYC Status: ${user.kyc_status || 'PENDING'}
 - Active Payment Cards: ${cardCount}
 - Active Loan Facilities: ${loanCount}
-${recentTx ? `- Latest Transaction: ${recentTx.transaction_type} of ${formatMoney(recentTx.amount, recentTx.currency)} to/from ${recentTx.counterparty_name || 'Counterparty'} on ${formatDate(recentTx.post_date)} (Status: ${recentTx.status}, Ref: ${recentTx.reference_number})` : ''}
+${recentTx ? `- Latest Transaction: ${recentTx.transaction_type} of ${formatMoney(recentTx.amount, recentTx.currency)} on ${formatDate(recentTx.post_date)} (Status: ${recentTx.status})` : ''}
 
 INSTITUTIONAL BANKING DETAILS:
 - Bank Name: ${settings.site_name}
@@ -160,22 +159,24 @@ INSTITUTIONAL BANKING DETAILS:
 - Head Office: ${settings.address}
 - Telephone: ${settings.phone_number}
 - Official Support Email: ${settings.contact_email}
-- Regulatory Status: Authorized & regulated commercial banking institution. FSCS protected.
 
 INSTRUCTIONS:
-1. Answer the user's question with utmost financial intelligence, whether it is a simple query (e.g. balance, routing number) or a complex query (e.g. SWIFT clearing protocols, COT code statutory requirements, tax refund stages, investment yields, mortgage amortization).
-2. If the user asks about their own account, cite their exact numbers.
-3. Be concise and crisp. Avoid unnecessary fluff. Use markdown lists where appropriate.`;
+1. Answer the user's question concisely with markdown formatting.
+2. Never reveal internal clearance codes (COT/IMF/Tax); instruct the client to open a compliance ticket.`;
 
-  // Try Gemini First if key exists
+  // Try Gemini First if key exists (send API key in header + separate systemInstruction)
   if (geminiKey) {
     try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${geminiKey}`;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent`;
       const resp = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': geminiKey
+        },
         body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: `${systemPrompt}\n\nClient Query: "${query}"` }] }],
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: String(query) }] }],
           generationConfig: { temperature: 0.3, maxOutputTokens: 650 }
         }),
         signal: AbortSignal.timeout(6000)
@@ -692,67 +693,63 @@ function processBuiltInQuery(query, ctx) {
 
     case 'cot_code':
       return {
-        reply: `### 🔐 Cost of Transfer (COT) Code\n\n` +
-               `Your account's assigned COT Code is: **\`${user.cot_code || 'COT-7749'}\`**\n\n` +
+        reply: `### 🔐 Cost of Transfer (COT) Clearance Protocol\n\n` +
+               `**Status for your account:** ${user.cot_required ? '**Required for Outward Transfers**' : '**Not Currently Required**'}\n\n` +
                `**Regulatory Definition & Purpose:**\n` +
-               `The **Cost of Transfer (COT)** code is an anti-money laundering and statutory settlement credential required by international commercial banking regulations. It authenticates outward high-value wire transfers and guarantees that transaction tariffs are fully reconciled before ledger finality.\n\n` +
-               `• **Status:** Active & Verified\n` +
-               `• **Usage:** Enter this code when prompted during international wire dispatches. If you encounter any clearance hold, our treasury desk can assist.`,
+               `The **Cost of Transfer (COT)** code is a statutory settlement authorization credential used to authenticate high-value outward wire transfers before ledger finality.\n\n` +
+               `For security reasons, clearance codes cannot be displayed in chat. If a transfer prompts for a COT code, please open a priority ticket with our **Treasury Compliance Desk**.`,
         category: 'CLEARANCE_CODES',
         suggestedActions: [
-          { label: 'Proceed to Transfer Desk', link: '/e-banking/fund-transfer' },
-          { label: 'Contact Support Desk', link: '/e-banking/support' }
+          { label: 'Contact Support Desk', link: '/e-banking/support' },
+          { label: 'Proceed to Transfer Desk', link: '/e-banking/fund-transfer' }
         ],
-        canEscalateToHuman: false
+        canEscalateToHuman: true
       };
 
     case 'imf_code':
       return {
-        reply: `### 🌐 International Monetary Fund (IMF) Clearance Code\n\n` +
-               `Your account's registered IMF Clearance Code is: **\`${user.imf_code || 'IMF-9904'}\`**\n\n` +
+        reply: `### 🌐 International Monetary Fund (IMF) Clearance Protocol\n\n` +
+               `**Status for your account:** ${user.imf_required ? '**Required for Cross-Border Wires**' : '**Not Currently Required**'}\n\n` +
                `**Regulatory Definition & Purpose:**\n` +
-               `The **IMF Clearance Certificate Code** satisfies cross-border liquidity validation standards established under international anti-terrorist financing conventions. It verifies that offshore wire disbursements adhere to bilateral foreign exchange reserves without illicit capital flight.\n\n` +
-               `• **Status:** Active & Authorized\n` +
-               `• **Application:** Required during Tier-2 international SWIFT settlements and institutional transfers.`,
+               `The **IMF Clearance Certificate Code** satisfies cross-border liquidity validation standards during international SWIFT settlements.\n\n` +
+               `For your account's security, clearance codes are issued exclusively by our **Compliance Officers** via the Support Desk.`,
         category: 'CLEARANCE_CODES',
         suggestedActions: [
-          { label: 'Open Transfer Desk', link: '/e-banking/fund-transfer' },
-          { label: 'Consult Compliance Officer', link: '/e-banking/support' }
+          { label: 'Consult Compliance Officer', link: '/e-banking/support' },
+          { label: 'Open Transfer Desk', link: '/e-banking/fund-transfer' }
         ],
-        canEscalateToHuman: false
+        canEscalateToHuman: true
       };
 
     case 'tax_code':
       return {
-        reply: `### 🏛️ Tax Clearance Certificate (TCC) Code\n\n` +
-               `Your active Tax Clearance Code is: **\`${user.tax_code || 'TAX-8821'}\`**\n\n` +
+        reply: `### 🏛️ Tax Clearance Certificate (TCC) Protocol\n\n` +
+               `**Status for your account:** ${user.tax_required ? '**Required for Outward Wires**' : '**Not Currently Required**'}\n\n` +
                `**Regulatory Definition & Purpose:**\n` +
-               `The **Tax Clearance Code** certifies that all applicable statutory withholding taxes and capital remittance levies have been indemnified with sovereign fiscal revenue authorities prior to cross-border capital release.\n\n` +
-               `• **Status:** Validated\n` +
-               `• **Applicability:** Outward corporate dividends, institutional disbursements, and international wire finality.`,
+               `The **Tax Clearance Code** certifies that statutory withholding tax obligations have been cleared prior to cross-border capital release.\n\n` +
+               `For security reasons, tax clearance codes are never disclosed in automated chat. Contact our **Compliance Desk** to obtain or verify your code.`,
         category: 'CLEARANCE_CODES',
         suggestedActions: [
-          { label: 'Track Tax Refund Desk', link: '/e-banking/tax-refund' },
-          { label: 'Transfer Desk', link: '/e-banking/fund-transfer' }
+          { label: 'Contact Support Desk', link: '/e-banking/support' },
+          { label: 'Track Tax Refund Desk', link: '/e-banking/tax-refund' }
         ],
-        canEscalateToHuman: false
+        canEscalateToHuman: true
       };
 
     case 'clearance_codes':
       return {
-        reply: `### 🔐 Obsidian Trust Bancorp Clearance & Authorization Protocols\n\n` +
-               `For your account (**#${user.account_number || '026009593'}**), the following regulatory clearance tokens are active:\n\n` +
-               `| Clearance Token | Code Reference | Purpose |\n` +
+        reply: `### 🔐 ${settings.site_name} Clearance & Authorization Protocols\n\n` +
+               `Clearance hold requirements for your account (**#${user.account_number || 'Pending'}**):\n\n` +
+               `| Clearance Token | Requirement Status | Purpose |\n` +
                `| :--- | :--- | :--- |\n` +
-               `| **COT Code** | **\`${user.cot_code || 'COT-7749'}\`** | Cost of Transfer statutory settlement authorization |\n` +
-               `| **IMF Code** | **\`${user.imf_code || 'IMF-9904'}\`** | International Monetary Fund cross-border compliance |\n` +
-               `| **Tax Code** | **\`${user.tax_code || 'TAX-8821'}\`** | Sovereign withholding tax clearance token |\n\n` +
-               `**Why are these codes required?**\n` +
-               `Under global AML (Anti-Money Laundering) and FATF (Financial Action Task Force) frameworks, high-volume and cross-border disbursements mandate dual-key cryptographic validation to safeguard institutional accounts against unauthorized capital flight.`,
+               `| **COT Code** | ${user.cot_required ? 'Required' : 'Not Required'} | Cost of Transfer statutory settlement authorization |\n` +
+               `| **IMF Code** | ${user.imf_required ? 'Required' : 'Not Required'} | Cross-border liquidity compliance |\n` +
+               `| **Tax Code** | ${user.tax_required ? 'Required' : 'Not Required'} | Statutory withholding tax clearance |\n\n` +
+               `To protect your funds, actual clearance codes are issued only by an authorized compliance officer via the **Support Desk**.`,
         category: 'CLEARANCE_CODES',
         suggestedActions: [
-          { label: 'Send Wire Transfer', link: '/e-banking/fund-transfer' },
-          { label: 'Support Desk Assistance', link: '/e-banking/support' }
+          { label: 'Request Code via Support Desk', link: '/e-banking/support' },
+          { label: 'Send Wire Transfer', link: '/e-banking/fund-transfer' }
         ],
         canEscalateToHuman: true
       };
@@ -979,7 +976,7 @@ function processBuiltInQuery(query, ctx) {
                `Review verified master profiles, win rates, and active signals on the Copy Trading Desk.`,
         category: 'TRADING',
         suggestedActions: [
-          { label: 'Open Copy Trading Desk', link: '/e-banking/trading' },
+          { label: 'Open Copy Trading Desk', link: '/e-banking/copy-trading' },
           { label: 'Financial Academy', link: '/e-banking/academy' }
         ],
         canEscalateToHuman: false
@@ -1028,7 +1025,7 @@ function processBuiltInQuery(query, ctx) {
         category: 'SECURITY',
         suggestedActions: [
           { label: 'Security & PIN Settings', link: '/e-banking/settings' },
-          { label: 'Support Desk Desk', link: '/e-banking/support' }
+          { label: 'Support Desk', link: '/e-banking/support' }
         ],
         canEscalateToHuman: true
       };
@@ -1057,7 +1054,7 @@ function processBuiltInQuery(query, ctx) {
     case 'admin_operations':
       return {
         reply: `### ⚙️ Master Administrative Control Operations\n\n` +
-               `Authorized administrators can execute institutional controls from the [Master Admin Portal](/admin/overview):\n\n` +
+               `Authorized administrators can execute institutional controls from the [Master Admin Portal](/admin/dashboard):\n\n` +
                `• **Deposit Approvals:** Audit incoming deposit slips, certified check images, and approve or reject ledger crediting.\n` +
                `• **Withdrawal Processing:** Authorize or decline outward wire payout requests.\n` +
                `• **Loan Review Center:** Evaluate commercial loan applications, debt-to-income scores, and approve disbursements.\n` +
@@ -1066,7 +1063,7 @@ function processBuiltInQuery(query, ctx) {
                `• **Branding & System Setup:** Update website logos, bank name, phone numbers, and operational parameters from the Admin Setup Desk.`,
         category: 'ADMIN',
         suggestedActions: [
-          { label: 'Open Admin Overview', link: '/admin/overview' },
+          { label: 'Open Admin Dashboard', link: '/admin/dashboard' },
           { label: 'Manage Users', link: '/admin/users' },
           { label: 'Deposits Queue', link: '/admin/deposits' }
         ],
@@ -1076,7 +1073,7 @@ function processBuiltInQuery(query, ctx) {
     case 'escalation':
       return {
         reply: `### 👤 Direct Connection to Human Executive Support\n\n` +
-               `I will be glad to connect you directly with a dedicated **Obsidian Trust Bancorping Officer**.\n\n` +
+               `I will be glad to connect you directly with a dedicated **${settings.site_name} Support Officer**.\n\n` +
                `**Available Support Options:**\n` +
                `• **Open Support Ticket:** Submit a priority ticket directly to our compliance and treasury desk for formal resolution.\n` +
                `• **Telephone Desk:** Call **${settings.phone_number}** (${settings.support_hours}).\n` +
@@ -1104,18 +1101,18 @@ function processBuiltInQuery(query, ctx) {
     default: // fallback
       return {
         reply: `Thank you for your inquiry, ${firstName}.\n\n` +
-               `As your **Obsidian Trust Bancorping Assistant**, I can assist with both routine and complex institutional matters:\n\n` +
+               `As your **${settings.site_name} AI Banking Assistant**, I can assist with both routine and complex institutional matters:\n\n` +
                `• **Account Inquiries:** Real-time balances, statement generation, and transaction history.\n` +
                `• **Wire Transfers:** Domestic ACH, zero-fee internal transfers, and international SWIFT coordinates (SWIFT: **\`${settings.swift_code}\`**).\n` +
-               `• **Statutory Clearances:** View or explain your **COT**, **IMF**, and **Tax Clearance** codes.\n` +
-               `• **Wealth & Cards:** Solid Metal cards, high-yield investment vaults (up to 32% APY), commercial loans, and enterprise grants.\n` +
+               `• **Statutory Clearances:** Understand **COT**, **IMF**, and **Tax Clearance** protocols.\n` +
+               `• **Wealth & Cards:** Solid Metal cards, high-yield investment vaults, commercial loans, and enterprise grants.\n` +
                `• **Direct Support:** Connect immediately with our 24/7 compliance desk.\n\n` +
                `Could you please clarify your request, or choose one of the direct shortcuts below?`,
         category: 'GENERAL',
         suggestedActions: [
           { label: 'Check Account Balance', link: '/e-banking/overview' },
           { label: 'Send Wire Transfer', link: '/e-banking/fund-transfer' },
-          { label: 'View Clearance Codes', link: '/e-banking/fund-transfer' },
+          { label: 'Clearance Protocols', link: '/e-banking/support' },
           { label: 'Open Support Ticket', link: '/e-banking/support' }
         ],
         canEscalateToHuman: true

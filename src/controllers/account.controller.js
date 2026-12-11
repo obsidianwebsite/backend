@@ -1,14 +1,19 @@
 const pool = require('../config/db');
+const { requireUserAccount } = require('../utils/ledger.util');
 
 // Account Overview & Summary Metrics for Dashboard
 async function getSummary(req, res) {
   try {
-    const accountId = req.user.account.id;
+    const userAccount = requireUserAccount(req, res);
+    if (!userAccount) return;
+    const accountId = userAccount.id;
 
-    // Fetch refreshed account balance with multi-balance and clearance metrics
+    // Fetch refreshed account balance with multi-balance and clearance flags (NEVER expose secret codes)
     const [accRows] = await pool.execute(
-      `SELECT a.id, a.account_number, a.account_type, a.currency, a.available_balance, a.ledger_balance, 
-              a.savings_balance, a.bonus_balance, a.investment_earnings, a.cot_code, a.tax_code, a.imf_code,
+      `SELECT a.id, a.account_number, a.account_type, a.currency, a.available_balance, a.ledger_balance,
+              COALESCE(a.savings_balance, 0) AS savings_balance,
+              COALESCE(a.bonus_balance, 0) AS bonus_balance,
+              COALESCE(a.investment_earnings, 0) AS investment_earnings,
               COALESCE(a.cot_required, 0) AS cot_required,
               COALESCE(a.tax_required, 0) AS tax_required,
               COALESCE(a.imf_required, 0) AS imf_required,
@@ -69,13 +74,10 @@ async function getSummary(req, res) {
           savingsBalance: parseFloat(account.savings_balance || 0).toFixed(2),
           bonusBalance: parseFloat(account.bonus_balance || 0).toFixed(2),
           investmentEarnings: parseFloat(account.investment_earnings || 0).toFixed(2),
-          cotCode: account.cot_code || 'COT-7749',
-          taxCode: account.tax_code || 'TAX-8821',
-          imfCode: account.imf_code || 'IMF-9904',
           cotRequired: !!account.cot_required,
           taxRequired: !!account.tax_required,
           imfRequired: !!account.imf_required,
-          kycStatus: account.kyc_status || 'VERIFIED',
+          kycStatus: account.kyc_status || 'PENDING',
           kycDocumentType: account.kyc_document_type || 'Passport',
           percentageChange: '+1.2%',
           status: (account.user_status === 'INACTIVE' || account.status === 'DORMANT' || account.status === 'FROZEN' || account.status === 'CLOSED') ? (account.user_status === 'INACTIVE' ? 'INACTIVE' : account.status) : account.status
@@ -122,68 +124,64 @@ async function getSummary(req, res) {
 // Account Statement & Ledger History with Filterable Queries
 async function getStatement(req, res) {
   try {
-    const accountId = req.user.account.id;
+    const userAccount = requireUserAccount(req, res);
+    if (!userAccount) return;
+    const accountId = userAccount.id;
     const { from, to, type, channel, search, limit = 50, offset = 0 } = req.query;
 
-    let query = `SELECT id, reference_number, transaction_type, channel, amount, fee, currency, 
-                        counterparty_name, counterparty_bank, counterparty_account, 
-                        counterparty_swift_routing, narration, status, post_date
-                 FROM transactions 
-                 WHERE account_id = ?`;
-    const params = [accountId];
+    const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
+    const safeOffset = Math.max(parseInt(offset, 10) || 0, 0);
+
+    let whereSql = ` WHERE account_id = ?`;
+    const filterParams = [accountId];
 
     if (from) {
-      query += ` AND post_date >= ?`;
-      params.push(`${from} 00:00:00`);
+      whereSql += ` AND post_date >= ?`;
+      filterParams.push(`${String(from).trim()} 00:00:00`);
     }
 
     if (to) {
-      query += ` AND post_date <= ?`;
-      params.push(`${to} 23:59:59`);
+      whereSql += ` AND post_date <= ?`;
+      filterParams.push(`${String(to).trim()} 23:59:59`);
     }
 
     if (type && type !== 'ALL') {
-      query += ` AND transaction_type = ?`;
-      params.push(type.toUpperCase());
+      whereSql += ` AND transaction_type = ?`;
+      filterParams.push(String(type).toUpperCase());
     }
 
     if (channel && channel !== 'ALL') {
-      query += ` AND channel = ?`;
-      params.push(channel.toUpperCase());
+      whereSql += ` AND channel = ?`;
+      filterParams.push(String(channel).toUpperCase());
     }
 
-    if (search) {
-      query += ` AND (reference_number LIKE ? OR counterparty_name LIKE ? OR narration LIKE ?)`;
+    if (search && typeof search === 'string' && search.trim()) {
+      whereSql += ` AND (reference_number LIKE ? OR counterparty_name LIKE ? OR narration LIKE ?)`;
       const s = `%${search.trim()}%`;
-      params.push(s, s, s);
+      filterParams.push(s, s, s);
     }
 
-    query += ` ORDER BY post_date DESC LIMIT ? OFFSET ?`;
-    params.push(parseInt(limit, 10), parseInt(offset, 10));
+    const query = `SELECT id, reference_number, transaction_type, channel, amount, fee, currency,
+                          counterparty_name, counterparty_bank, counterparty_account,
+                          counterparty_swift_routing, narration, status, post_date
+                   FROM transactions
+                   ${whereSql}
+                   ORDER BY post_date DESC
+                   LIMIT ${safeLimit} OFFSET ${safeOffset}`;
 
-    const [rows] = await pool.execute(query, params);
+    const [rows] = await pool.execute(query, filterParams);
 
-    // Count total filtered records
-    let countQuery = `SELECT COUNT(id) as total FROM transactions WHERE account_id = ?`;
-    const countParams = [accountId];
-    if (from) { countQuery += ` AND post_date >= ?`; countParams.push(`${from} 00:00:00`); }
-    if (to) { countQuery += ` AND post_date <= ?`; countParams.push(`${to} 23:59:59`); }
-    if (type && type !== 'ALL') { countQuery += ` AND transaction_type = ?`; countParams.push(type.toUpperCase()); }
-    if (search) {
-      countQuery += ` AND (reference_number LIKE ? OR counterparty_name LIKE ? OR narration LIKE ?)`;
-      const s = `%${search.trim()}%`;
-      countParams.push(s, s, s);
-    }
-
-    const [[{ total }]] = await pool.execute(countQuery, countParams);
+    // Count total filtered records using the EXACT same WHERE clause (including channel!)
+    const countQuery = `SELECT COUNT(id) as total FROM transactions ${whereSql}`;
+    const [[{ total }]] = await pool.execute(countQuery, filterParams);
 
     return res.status(200).json({
       success: true,
       status: 'SUCCESS',
       data: {
         total,
-        limit: parseInt(limit, 10),
-        offset: parseInt(offset, 10),
+        limit: safeLimit,
+        offset: safeOffset,
         transactions: rows.map(t => ({
           id: t.id,
           reference: t.reference_number,

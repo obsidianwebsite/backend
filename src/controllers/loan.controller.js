@@ -1,5 +1,9 @@
 const { v4: uuidv4 } = require('uuid');
 const pool = require('../config/db');
+const { generateRef, requireUserAccount } = require('../utils/ledger.util');
+
+const VALID_LOAN_TYPES = new Set(['PERSONAL', 'CAR_LOAN', 'MORTGAGE']);
+const MAX_LOAN_MONTHS = 360; // 30 years max to prevent CPU/OOM DoS
 
 function calculateAmortization(principal, annualRate, months) {
   const monthlyRate = annualRate / 100 / 12;
@@ -30,7 +34,9 @@ function calculateAmortization(principal, annualRate, months) {
 // List Loans for User's Primary Account (with full status tracking & amortization)
 async function listLoans(req, res) {
   try {
-    const accountId = req.user.account.id;
+    const userAccount = requireUserAccount(req, res);
+    if (!userAccount) return;
+    const accountId = userAccount.id;
 
     const [loans] = await pool.execute(
       `SELECT * FROM loans WHERE account_id = ? ORDER BY created_at DESC`,
@@ -70,26 +76,35 @@ async function listLoans(req, res) {
   }
 }
 
-// Customer submits Car Loan or Mortgage application
+// Customer submits Personal, Car Loan, or Mortgage application
 async function applyLoan(req, res) {
   try {
-    const accountId = req.user.account.id;
+    const userAccount = requireUserAccount(req, res);
+    if (!userAccount) return;
+    const accountId = userAccount.id;
     const {
       loanType = 'PERSONAL', // 'CAR_LOAN' | 'MORTGAGE' | 'PERSONAL'
       principalAmount,
       termMonths,
       monthlyIncome,
       assetDetails
-    } = req.body;
+    } = req.body || {};
+
+    if (!VALID_LOAN_TYPES.has(loanType)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Loan type must be PERSONAL, CAR_LOAN, or MORTGAGE.'
+      });
+    }
 
     const principal = parseFloat(principalAmount);
     const months = parseInt(termMonths, 10);
     const income = parseFloat(monthlyIncome || 0);
 
-    if (isNaN(principal) || principal <= 0 || isNaN(months) || months <= 0) {
+    if (isNaN(principal) || principal <= 0 || principal > 50000000 || isNaN(months) || months < 1 || months > MAX_LOAN_MONTHS) {
       return res.status(400).json({
         success: false,
-        message: 'Principal amount and term in months must be valid positive numbers.'
+        message: `Principal must be positive (max $50M) and term must be between 1 and ${MAX_LOAN_MONTHS} months.`
       });
     }
 
@@ -112,7 +127,7 @@ async function applyLoan(req, res) {
     }
 
     const { monthlyInstallment, schedule } = calculateAmortization(principal, apr, months);
-    const ref = `${prefix}-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+    const ref = generateRef(prefix).slice(0, 32);
 
     await pool.execute(
       `INSERT INTO loans (
@@ -160,17 +175,21 @@ async function applyLoan(req, res) {
 // Public / Client Loan Calculator Engine
 function calculateLoan(req, res) {
   try {
-    const { amount, termYears = 3, termMonths, apr, rate } = req.body;
+    const { amount, termYears = 3, termMonths, apr, rate } = req.body || {};
 
-    const principal = parseFloat(amount || 10000);
-    const months = termMonths ? parseInt(termMonths, 10) : Math.round(parseFloat(termYears || 3) * 12);
+    const principal = parseFloat(amount !== undefined ? amount : 10000);
+    const months = termMonths !== undefined ? parseInt(termMonths, 10) : Math.round(parseFloat(termYears || 3) * 12);
     const annualRate = parseFloat(apr !== undefined ? apr : (rate !== undefined ? rate : 5.5));
 
-    if (isNaN(principal) || principal <= 0 || isNaN(months) || months <= 0) {
+    if (
+      isNaN(principal) || principal <= 0 || principal > 100000000 ||
+      isNaN(months) || months < 1 || months > MAX_LOAN_MONTHS ||
+      isNaN(annualRate) || annualRate < 0 || annualRate > 50
+    ) {
       return res.status(400).json({
         success: false,
         status: 'VALIDATION_ERROR',
-        message: 'Valid positive amount and term are required.'
+        message: `Valid amount (>0), term (1-${MAX_LOAN_MONTHS} months), and APR (0-50%) are required.`
       });
     }
 

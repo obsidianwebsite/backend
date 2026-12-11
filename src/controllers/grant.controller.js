@@ -1,12 +1,15 @@
 const { v4: uuidv4 } = require('uuid');
 const pool = require('../config/db');
+const { generateRef, roundMoney, syncPrimaryWallet, requireUserAccount } = require('../utils/ledger.util');
 
 // Customer: Submit Grant Application
 async function applyGrant(req, res) {
   try {
-    const accountId = req.user.account.id;
+    const userAccount = requireUserAccount(req, res);
+    if (!userAccount) return;
+    const accountId = userAccount.id;
     const userId = req.user.id;
-    const { programmeName, category, amountRequested, businessPurpose } = req.body;
+    const { programmeName, category, amountRequested, businessPurpose } = req.body || {};
 
     if (!programmeName || !amountRequested || !businessPurpose) {
       return res.status(400).json({
@@ -15,7 +18,7 @@ async function applyGrant(req, res) {
       });
     }
 
-    const amount = parseFloat(amountRequested);
+    const amount = roundMoney(parseFloat(amountRequested));
     if (isNaN(amount) || amount <= 0) {
       return res.status(400).json({
         success: false,
@@ -23,15 +26,12 @@ async function applyGrant(req, res) {
       });
     }
 
-    const today = new Date();
-    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '');
-    const randCode = Math.floor(1000 + Math.random() * 9000);
-    const referenceNumber = `GRT-OTB-${dateStr}-${randCode}`;
+    const referenceNumber = generateRef('GRT-OTB');
     const grantId = uuidv4();
 
     await pool.execute(
       `INSERT INTO grants (
-        id, user_id, account_id, reference_number, programme_name, 
+        id, user_id, account_id, reference_number, programme_name,
         category, amount_requested, business_purpose, status
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PROCESSING')`,
       [
@@ -39,10 +39,10 @@ async function applyGrant(req, res) {
         userId,
         accountId,
         referenceNumber,
-        programmeName.trim(),
-        category || 'Business Development',
+        String(programmeName).trim(),
+        typeof category === 'string' && category.trim() ? category.trim() : 'Business Development',
         amount,
-        businessPurpose.trim()
+        String(businessPurpose).trim()
       ]
     );
 
@@ -52,7 +52,7 @@ async function applyGrant(req, res) {
       data: {
         id: grantId,
         referenceNumber,
-        programmeName,
+        programmeName: String(programmeName).trim(),
         amountRequested: amount.toFixed(2),
         status: 'PROCESSING'
       }
@@ -103,12 +103,12 @@ async function listAdminGrants(req, res) {
   }
 }
 
-// Admin: Review Grant (Approve, Reject, or Disburse funds atomically)
+// Admin: Review Grant (Approve, Reject, or Disburse funds atomically with strict state machine)
 async function reviewGrant(req, res) {
   const conn = await pool.getConnection();
   try {
     const { id } = req.params;
-    const { action, adminRemarks } = req.body; // action: 'APPROVE', 'REJECT', 'DISBURSE'
+    const { action, adminRemarks } = req.body || {}; // action: 'APPROVE', 'REJECT', 'DISBURSE'
 
     if (!['APPROVE', 'REJECT', 'DISBURSE'].includes(action)) {
       return res.status(400).json({ success: false, message: 'Action must be APPROVE, REJECT, or DISBURSE.' });
@@ -131,10 +131,25 @@ async function reviewGrant(req, res) {
 
     const grant = grants[0];
 
+    // Enforce terminal states
+    if (grant.status === 'DISBURSED') {
+      await conn.rollback();
+      return res.status(400).json({ success: false, message: 'Grant funds have already been disbursed and cannot be modified.' });
+    }
+    if (grant.status === 'REJECTED') {
+      await conn.rollback();
+      return res.status(400).json({ success: false, message: 'Rejected grants cannot be approved or disbursed.' });
+    }
+
     if (action === 'REJECT') {
       await conn.execute(
         `UPDATE grants SET status = 'REJECTED', admin_remarks = ? WHERE id = ?`,
         [adminRemarks || 'Application did not meet grant qualification requirements.', id]
+      );
+      await conn.execute(
+        `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+         VALUES (?, ?, 'GRANT_REJECTED', ?, ?, ?)`,
+        [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ grantId: id })]
       );
       await conn.commit();
       return res.status(200).json({ success: true, message: 'Grant marked as REJECTED.' });
@@ -145,37 +160,36 @@ async function reviewGrant(req, res) {
         `UPDATE grants SET status = 'APPROVED', admin_remarks = ? WHERE id = ?`,
         [adminRemarks || 'Grant application approved. Awaiting capital disbursement.', id]
       );
+      await conn.execute(
+        `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+         VALUES (?, ?, 'GRANT_APPROVED', ?, ?, ?)`,
+        [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ grantId: id })]
+      );
       await conn.commit();
       return res.status(200).json({ success: true, message: 'Grant status set to APPROVED.' });
     }
 
     if (action === 'DISBURSE') {
-      if (grant.status === 'DISBURSED') {
-        await conn.rollback();
-        return res.status(400).json({ success: false, message: 'Grant funds have already been disbursed.' });
-      }
+      const grantAmount = roundMoney(parseFloat(grant.amount_requested));
+      const newAvail = roundMoney(parseFloat(grant.available_balance) + grantAmount);
+      const newLedger = roundMoney(parseFloat(grant.ledger_balance) + grantAmount);
 
-      const grantAmount = parseFloat(grant.amount_requested);
-      const newAvail = parseFloat(grant.available_balance) + grantAmount;
-      const newLedger = parseFloat(grant.ledger_balance) + grantAmount;
-
-      // Credit customer account
       await conn.execute(
         `UPDATE accounts SET available_balance = ?, ledger_balance = ? WHERE id = ?`,
         [newAvail, newLedger, grant.account_id]
       );
 
-      // Update grant record
+      await syncPrimaryWallet(conn, grant.account_id);
+
       await conn.execute(
         `UPDATE grants SET status = 'DISBURSED', disbursed_at = NOW(), admin_remarks = ? WHERE id = ?`,
         [adminRemarks || 'Grant funds disbursed into customer commercial checking account.', id]
       );
 
-      // Insert transaction
       await conn.execute(
         `INSERT INTO transactions (
-          id, account_id, reference_number, transaction_type, channel, 
-          amount, fee, currency, counterparty_name, counterparty_bank, 
+          id, account_id, reference_number, transaction_type, channel,
+          amount, fee, currency, counterparty_name, counterparty_bank,
           counterparty_account, narration, status
         ) VALUES (?, ?, ?, 'CREDIT', 'DEPOSIT', ?, 0, ?, 'Obsidian Trust Bancorp Capital Foundation', 'Obsidian Trust Bancorp PLC', 'FEDERAL-GRANT-VAULT', ?, 'COMPLETED')`,
         [
@@ -188,6 +202,12 @@ async function reviewGrant(req, res) {
         ]
       );
 
+      await conn.execute(
+        `INSERT INTO audit_logs (id, user_id, event_type, ip_address, user_agent, metadata)
+         VALUES (?, ?, 'GRANT_DISBURSED', ?, ?, ?)`,
+        [uuidv4(), req.user.id, req.user.clientIp, (req.headers['user-agent'] || 'Admin Console').slice(0, 255), JSON.stringify({ grantId: id, amount: grantAmount, accountId: grant.account_id })]
+      );
+
       await conn.commit();
 
       return res.status(200).json({
@@ -197,7 +217,7 @@ async function reviewGrant(req, res) {
       });
     }
   } catch (err) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     console.error('Error in reviewGrant:', err);
     return res.status(500).json({ success: false, message: 'Failed to process grant review.' });
   } finally {

@@ -45,6 +45,10 @@ async function runFeatureMigration() {
     if (!userColNames.includes('kyc_document_url')) {
       await conn.query(`ALTER TABLE users ADD COLUMN kyc_document_url VARCHAR(255) DEFAULT NULL AFTER kyc_document_type`);
     }
+    if (!userColNames.includes('country')) {
+      await conn.query(`ALTER TABLE users ADD COLUMN country VARCHAR(100) DEFAULT 'United Kingdom' AFTER zip_code`);
+    }
+    await conn.query(`ALTER TABLE users MODIFY COLUMN kyc_photo_url LONGTEXT`);
 
     // 2. Add columns to `accounts` if they don't exist
     console.log('🔧 [Accounts] Ensuring multi-balance & clearance code columns exist...');
@@ -52,22 +56,31 @@ async function runFeatureMigration() {
     const accColNames = accCols.map(c => c.Field);
 
     if (!accColNames.includes('savings_balance')) {
-      await conn.query(`ALTER TABLE accounts ADD COLUMN savings_balance DECIMAL(18, 4) NOT NULL DEFAULT 45200.0000 AFTER ledger_balance`);
+      await conn.query(`ALTER TABLE accounts ADD COLUMN savings_balance DECIMAL(18, 4) NOT NULL DEFAULT 0.0000 AFTER ledger_balance`);
     }
     if (!accColNames.includes('bonus_balance')) {
-      await conn.query(`ALTER TABLE accounts ADD COLUMN bonus_balance DECIMAL(18, 4) NOT NULL DEFAULT 1500.0000 AFTER savings_balance`);
+      await conn.query(`ALTER TABLE accounts ADD COLUMN bonus_balance DECIMAL(18, 4) NOT NULL DEFAULT 0.0000 AFTER savings_balance`);
     }
     if (!accColNames.includes('investment_earnings')) {
-      await conn.query(`ALTER TABLE accounts ADD COLUMN investment_earnings DECIMAL(18, 4) NOT NULL DEFAULT 12850.5000 AFTER bonus_balance`);
+      await conn.query(`ALTER TABLE accounts ADD COLUMN investment_earnings DECIMAL(18, 4) NOT NULL DEFAULT 0.0000 AFTER bonus_balance`);
     }
     if (!accColNames.includes('cot_code')) {
-      await conn.query(`ALTER TABLE accounts ADD COLUMN cot_code VARCHAR(32) DEFAULT 'COT-7749' AFTER status`);
+      await conn.query(`ALTER TABLE accounts ADD COLUMN cot_code VARCHAR(100) DEFAULT 'COT-7749' AFTER status`);
     }
     if (!accColNames.includes('tax_code')) {
-      await conn.query(`ALTER TABLE accounts ADD COLUMN tax_code VARCHAR(32) DEFAULT 'TAX-8821' AFTER cot_code`);
+      await conn.query(`ALTER TABLE accounts ADD COLUMN tax_code VARCHAR(100) DEFAULT 'TAX-8821' AFTER cot_code`);
     }
     if (!accColNames.includes('imf_code')) {
-      await conn.query(`ALTER TABLE accounts ADD COLUMN imf_code VARCHAR(32) DEFAULT 'IMF-9904' AFTER tax_code`);
+      await conn.query(`ALTER TABLE accounts ADD COLUMN imf_code VARCHAR(100) DEFAULT 'IMF-9904' AFTER tax_code`);
+    }
+    if (!accColNames.includes('cot_required')) {
+      await conn.query(`ALTER TABLE accounts ADD COLUMN cot_required BOOLEAN NOT NULL DEFAULT FALSE AFTER imf_code`);
+    }
+    if (!accColNames.includes('tax_required')) {
+      await conn.query(`ALTER TABLE accounts ADD COLUMN tax_required BOOLEAN NOT NULL DEFAULT FALSE AFTER cot_required`);
+    }
+    if (!accColNames.includes('imf_required')) {
+      await conn.query(`ALTER TABLE accounts ADD COLUMN imf_required BOOLEAN NOT NULL DEFAULT FALSE AFTER tax_required`);
     }
 
     // 3. Add columns to `cards` table if needed
@@ -202,7 +215,9 @@ async function runFeatureMigration() {
         end_date DATETIME NOT NULL,
         PRIMARY KEY (id),
         KEY idx_user_investments_user (user_id),
+        KEY idx_user_investments_account (account_id),
         CONSTRAINT fk_invest_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+        CONSTRAINT fk_invest_account FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE,
         CONSTRAINT fk_invest_plan FOREIGN KEY (plan_id) REFERENCES investment_plans (id) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
@@ -470,15 +485,54 @@ async function runFeatureMigration() {
       }
     }
 
-    // 14. Ensure sample withdrawals, grants, and tax refunds exist for demonstration
-    const [demoUsers] = await conn.query(`SELECT u.id, a.id as account_id FROM users u JOIN accounts a ON a.user_id = u.id WHERE u.email = 'david.chen@example.com' LIMIT 1`);
+    // 9b. Create `support_tickets` and `support_messages` tables
+    console.log('📦 [Tables] Creating support_tickets & support_messages tables...');
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS support_tickets (
+        id VARCHAR(36) PRIMARY KEY,
+        user_id VARCHAR(36) NOT NULL,
+        ticket_number VARCHAR(30) UNIQUE NOT NULL,
+        subject VARCHAR(255) NOT NULL,
+        department VARCHAR(50) DEFAULT 'GENERAL_SUPPORT',
+        priority VARCHAR(20) DEFAULT 'MEDIUM',
+        status VARCHAR(20) DEFAULT 'OPEN',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_user_id (user_id),
+        INDEX idx_status (status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS support_messages (
+        id VARCHAR(36) PRIMARY KEY,
+        ticket_id VARCHAR(36) NOT NULL,
+        sender_id VARCHAR(36) NOT NULL,
+        sender_role VARCHAR(20) NOT NULL,
+        sender_name VARCHAR(150),
+        message TEXT NOT NULL,
+        attachments TEXT,
+        is_read BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_ticket_id (ticket_id),
+        INDEX idx_sender_id (sender_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
+    // 14. Ensure sample sub-balances, withdrawals, grants, and tax refunds exist for Demo User
+    const [demoUsers] = await conn.query(`SELECT u.id, a.id as account_id FROM users u JOIN accounts a ON a.user_id = u.id WHERE u.email = 'demo@otbplcfin.com' LIMIT 1`);
     if (demoUsers.length > 0) {
       const demoUser = demoUsers[0];
+
+      // Seed realistic demo sub-balances ONLY for the demo account (not for newly registered users!)
+      await conn.execute(
+        `UPDATE accounts SET savings_balance = 45200.0000, bonus_balance = 1500.0000, investment_earnings = 12850.5000 WHERE id = ? AND savings_balance = 0`,
+        [demoUser.account_id]
+      );
 
       // Sample Withdrawal
       const [existingW] = await conn.query(`SELECT COUNT(*) as cnt FROM withdrawals WHERE user_id = ?`, [demoUser.id]);
       if (existingW[0].cnt === 0) {
-        console.log('🌱 [Seed] Creating sample pending withdrawal for David Chen...');
+        console.log('🌱 [Seed] Creating sample pending withdrawal for Demo Customer...');
         await conn.execute(
           `INSERT INTO withdrawals (id, account_id, user_id, reference_number, amount, fee, currency, method, destination_details, status)
            VALUES (?, ?, ?, 'WTH-OTB-20261015-8812', 4500.0000, 15.0000, 'USD', 'BANK_WIRE', 'Citibank NA, Account #9928172918, Swift: CITIUS33', 'PENDING_APPROVAL')`,
@@ -489,7 +543,7 @@ async function runFeatureMigration() {
       // Sample Grant Application
       const [existingG] = await conn.query(`SELECT COUNT(*) as cnt FROM grants WHERE user_id = ?`, [demoUser.id]);
       if (existingG[0].cnt === 0) {
-        console.log('🌱 [Seed] Creating sample grant application for David Chen...');
+        console.log('🌱 [Seed] Creating sample grant application for Demo Customer...');
         await conn.execute(
           `INSERT INTO grants (id, user_id, account_id, reference_number, programme_name, category, amount_requested, business_purpose, status)
            VALUES (?, ?, ?, 'GRT-OTB-20261015-4421', 'Clean Energy Tech Innovation Grant', 'Technology', 25000.0000, 'Expansion of solar battery storage facility and microgrid distribution infrastructure.', 'PROCESSING')`,
@@ -500,7 +554,7 @@ async function runFeatureMigration() {
       // Sample Tax Refund Claim
       const [existingT] = await conn.query(`SELECT COUNT(*) as cnt FROM tax_refunds WHERE user_id = ?`, [demoUser.id]);
       if (existingT[0].cnt === 0) {
-        console.log('🌱 [Seed] Creating sample IRS tax refund claim for David Chen...');
+        console.log('🌱 [Seed] Creating sample IRS tax refund claim for Demo Customer...');
         await conn.execute(
           `INSERT INTO tax_refunds (id, user_id, account_id, filing_id, tax_year, ssn_tin_masked, expected_amount, filing_status, refund_stage, notes)
            VALUES (?, ?, ?, 'IRS-TX-2025-9921', '2025', '***-**-4892', 4850.0000, 'SINGLE', 'UNDER_REVIEW', 'Form 1040 processed. Direct deposit queued upon IRS clearance.')`,

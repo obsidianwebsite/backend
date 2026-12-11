@@ -38,9 +38,17 @@ async function changePassword(req, res) {
       [userId]
     );
 
-    const isMatch = await bcrypt.compare(oldPassword, rows[0].password_hash);
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        status: 'USER_NOT_FOUND',
+        message: 'User account not found.'
+      });
+    }
+
+    const isMatch = await bcrypt.compare(String(oldPassword), rows[0].password_hash);
     if (!isMatch) {
-      return res.status(401).json({
+      return res.status(400).json({
         success: false,
         status: 'INVALID_OLD_PASSWORD',
         message: 'Current password provided is incorrect.'
@@ -105,11 +113,11 @@ async function changePin(req, res) {
     }
 
     const pinStr = newPin.toString().trim();
-    if (pinStr.length < 4 || pinStr.length > 6 || isNaN(Number(pinStr))) {
+    if (!/^\d{4,6}$/.test(pinStr)) {
       return res.status(400).json({
         success: false,
         status: 'INVALID_PIN_FORMAT',
-        message: 'PIN must be an integer between 4 and 6 digits.'
+        message: 'PIN must be a numeric code between 4 and 6 digits.'
       });
     }
 
@@ -119,9 +127,17 @@ async function changePin(req, res) {
       [userId]
     );
 
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        status: 'USER_NOT_FOUND',
+        message: 'User account not found.'
+      });
+    }
+
     const isMatch = await bcrypt.compare(oldPin.toString().trim(), rows[0].pin_hash);
     if (!isMatch) {
-      return res.status(401).json({
+      return res.status(400).json({
         success: false,
         status: 'INVALID_OLD_PIN',
         message: 'Current PIN provided is incorrect.'

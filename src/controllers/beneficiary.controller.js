@@ -1,15 +1,18 @@
 const { v4: uuidv4 } = require('uuid');
 const pool = require('../config/db');
+const { requireUserAccount } = require('../utils/ledger.util');
 
 // List All Saved Beneficiaries
 async function listBeneficiaries(req, res) {
   try {
-    const accountId = req.user.account.id;
+    const userAccount = requireUserAccount(req, res);
+    if (!userAccount) return;
+    const accountId = userAccount.id;
 
     const [rows] = await pool.execute(
-      `SELECT id, name, bank_name, account_number, swift_routing, bank_address, created_at 
-       FROM beneficiaries 
-       WHERE account_id = ? 
+      `SELECT id, name, bank_name, account_number, swift_routing, bank_address, created_at
+       FROM beneficiaries
+       WHERE account_id = ?
        ORDER BY created_at DESC`,
       [accountId]
     );
@@ -32,14 +35,33 @@ async function listBeneficiaries(req, res) {
 // Add New Beneficiary
 async function addBeneficiary(req, res) {
   try {
-    const accountId = req.user.account.id;
-    const { name, bankName, accountNumber, swiftRouting, bankAddress } = req.body;
+    const userAccount = requireUserAccount(req, res);
+    if (!userAccount) return;
+    const accountId = userAccount.id;
+    const { name, bankName, accountNumber, swiftRouting, bankAddress } = req.body || {};
 
     if (!name || !bankName || !accountNumber) {
       return res.status(400).json({
         success: false,
         status: 'VALIDATION_ERROR',
         message: 'Beneficiary Name, Bank Name, and Account Number are required.'
+      });
+    }
+
+    const cleanName = String(name).trim();
+    const cleanBank = String(bankName).trim();
+    const cleanAcc = String(accountNumber).trim();
+
+    // Prevent duplicate beneficiary entries for the same account
+    const [existing] = await pool.execute(
+      `SELECT id FROM beneficiaries WHERE account_id = ? AND account_number = ? LIMIT 1`,
+      [accountId, cleanAcc]
+    );
+    if (existing.length > 0) {
+      return res.status(409).json({
+        success: false,
+        status: 'DUPLICATE_BENEFICIARY',
+        message: 'A beneficiary with this account number is already saved.'
       });
     }
 
@@ -50,11 +72,11 @@ async function addBeneficiary(req, res) {
       [
         id,
         accountId,
-        name.trim(),
-        bankName.trim(),
-        accountNumber.trim(),
-        swiftRouting ? swiftRouting.trim() : null,
-        bankAddress ? bankAddress.trim() : null
+        cleanName,
+        cleanBank,
+        cleanAcc,
+        swiftRouting ? String(swiftRouting).trim() : null,
+        bankAddress ? String(bankAddress).trim() : null
       ]
     );
 
@@ -64,9 +86,9 @@ async function addBeneficiary(req, res) {
       message: 'Beneficiary added successfully.',
       data: {
         id,
-        name,
-        bankName,
-        accountNumber
+        name: cleanName,
+        bankName: cleanBank,
+        accountNumber: cleanAcc
       }
     });
   } catch (err) {
@@ -82,7 +104,9 @@ async function addBeneficiary(req, res) {
 // Delete Beneficiary by ID
 async function deleteBeneficiary(req, res) {
   try {
-    const accountId = req.user.account.id;
+    const userAccount = requireUserAccount(req, res);
+    if (!userAccount) return;
+    const accountId = userAccount.id;
     const { id } = req.params;
 
     const [result] = await pool.execute(

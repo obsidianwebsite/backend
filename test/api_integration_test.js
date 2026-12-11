@@ -223,6 +223,7 @@ async function runTests() {
       swift: 'UBSWCHZH',
       type: 'DT', // Domestic Transfer, $5 fee
       amt: '500.00',
+      pin: '1234',
       comment: 'Quarterly Retainer Disbursal',
       saveBeneficiary: false
     };

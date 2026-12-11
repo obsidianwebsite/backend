@@ -11,7 +11,9 @@ const { v4: uuidv4 } = require('uuid');
 
 function generateAmortizationSchedule(principal, annualRate, months) {
   const monthlyRate = annualRate / 100 / 12;
-  const monthlyInstallment = (principal * monthlyRate) / (1 - Math.pow(1 + monthlyRate, -months));
+  const monthlyInstallment = monthlyRate === 0
+    ? principal / months
+    : (principal * monthlyRate) / (1 - Math.pow(1 + monthlyRate, -months));
   let balance = principal;
   const schedule = [];
 

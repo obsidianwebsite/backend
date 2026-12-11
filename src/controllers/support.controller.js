@@ -1,14 +1,17 @@
+const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
 const pool = require('../config/db');
 const emailService = require('../services/email.service');
 const chatbotService = require('../services/chatbot.service');
+
+const VALID_TICKET_STATUSES = new Set(['OPEN', 'IN_PROGRESS', 'AWAITING_USER', 'RESOLVED', 'CLOSED']);
 
 // =============================================================================
 // 1. PUBLIC CONTACT INQUIRY
 // =============================================================================
 async function submitContactInquiry(req, res) {
   try {
-    const { name, email, phone, subject, message } = req.body;
+    const { name, email, phone, subject, message } = req.body || {};
 
     if (!name || !email || !subject || !message) {
       return res.status(400).json({
@@ -24,11 +27,11 @@ async function submitContactInquiry(req, res) {
        VALUES (?, ?, ?, ?, ?, ?, 'NEW')`,
       [
         id,
-        name.trim(),
-        email.trim().toLowerCase(),
-        phone ? phone.trim() : null,
-        subject.trim(),
-        message.trim()
+        String(name).trim(),
+        String(email).trim().toLowerCase(),
+        phone ? String(phone).trim() : null,
+        String(subject).trim(),
+        String(message).trim()
       ]
     );
 
@@ -51,10 +54,9 @@ async function submitContactInquiry(req, res) {
 // 2. USER SUPPORT DESK TICKETS
 // =============================================================================
 
-// Generate unique ticket number: VA-TKT-XXXXXX
+// Generate unique high-entropy ticket number: OTB-TKT-XXXXXXXX
 function generateTicketNumber() {
-  const random = Math.floor(100000 + Math.random() * 900000);
-  return `VA-TKT-${random}`;
+  return `OTB-TKT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
 // POST /api/v1/support/tickets (Create Ticket)
@@ -62,9 +64,9 @@ async function createTicket(req, res) {
   const conn = await pool.getConnection();
   try {
     const userId = req.user.id;
-    const { subject, department = 'GENERAL_SUPPORT', priority = 'MEDIUM', message } = req.body;
+    const { subject, department = 'GENERAL_SUPPORT', priority = 'MEDIUM', message } = req.body || {};
 
-    if (!subject || !message) {
+    if (!subject || !message || !String(subject).trim() || !String(message).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Subject and initial message are required to open a support ticket.'
@@ -79,25 +81,24 @@ async function createTicket(req, res) {
     await conn.execute(
       `INSERT INTO support_tickets (id, user_id, ticket_number, subject, department, priority, status)
        VALUES (?, ?, ?, ?, ?, ?, 'OPEN')`,
-      [ticketId, userId, ticketNumber, subject.trim(), department, priority]
+      [ticketId, userId, ticketNumber, String(subject).trim(), String(department).slice(0, 50), String(priority).slice(0, 20)]
     );
 
     const messageId = uuidv4();
     await conn.execute(
       `INSERT INTO support_messages (id, ticket_id, sender_id, sender_role, sender_name, message, is_read)
        VALUES (?, ?, ?, 'USER', ?, ?, FALSE)`,
-      [messageId, ticketId, userId, req.user.fullName || 'Client', message.trim()]
+      [messageId, ticketId, userId, req.user.fullName || 'Client', String(message).trim()]
     );
 
     await conn.commit();
 
-    // Asynchronously dispatch Resend email notification
     if (req.user && req.user.email) {
       emailService.sendSupportTicketCreatedAlert({
         to: req.user.email,
         customerName: req.user.fullName || `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || 'Client',
         ticketNumber,
-        subject: subject.trim(),
+        subject: String(subject).trim(),
         department,
         priority
       }).catch(err => console.error('[Email Notification Error]:', err));
@@ -110,14 +111,14 @@ async function createTicket(req, res) {
       data: {
         ticketId,
         ticketNumber,
-        subject,
+        subject: String(subject).trim(),
         department,
         priority,
         status: 'OPEN'
       }
     });
   } catch (err) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     console.error('Error creating ticket:', err);
     return res.status(500).json({
       success: false,
@@ -133,16 +134,15 @@ async function sendSupportEmailToAdmin(req, res) {
   const conn = await pool.getConnection();
   try {
     const userId = req.user.id;
-    const { subject, department = 'GENERAL_SUPPORT', priority = 'MEDIUM', message } = req.body;
+    const { subject, department = 'GENERAL_SUPPORT', priority = 'MEDIUM', message } = req.body || {};
 
-    if (!subject || !message) {
+    if (!subject || !message || !String(subject).trim() || !String(message).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Subject and message are required to dispatch a support email.'
       });
     }
 
-    // Get user's primary account details
     const [accounts] = await pool.execute(
       `SELECT account_number, currency, available_balance FROM accounts WHERE user_id = ? LIMIT 1`,
       [userId]
@@ -158,46 +158,53 @@ async function sendSupportEmailToAdmin(req, res) {
     await conn.execute(
       `INSERT INTO support_tickets (id, user_id, ticket_number, subject, department, priority, status)
        VALUES (?, ?, ?, ?, ?, ?, 'OPEN')`,
-      [ticketId, userId, ticketNumber, subject.trim(), department, priority]
+      [ticketId, userId, ticketNumber, String(subject).trim(), String(department).slice(0, 50), String(priority).slice(0, 20)]
     );
 
     const messageId = uuidv4();
     await conn.execute(
       `INSERT INTO support_messages (id, ticket_id, sender_id, sender_role, sender_name, message, is_read)
        VALUES (?, ?, ?, 'USER', ?, ?, FALSE)`,
-      [messageId, ticketId, userId, customerName, message.trim()]
+      [messageId, ticketId, userId, customerName, String(message).trim()]
     );
 
     await conn.commit();
 
-    // Dispatch direct email to admin via Resend
     const emailResult = await emailService.sendUserToAdminSupportEmail({
       fromUser: req.user,
       customerName,
       accountNumber: account.account_number || 'N/A',
-      subject: subject.trim(),
+      subject: String(subject).trim(),
       department,
       priority,
-      message: message.trim(),
+      message: String(message).trim(),
       ticketNumber
     });
 
-    // Also dispatch confirmation alert to customer
     if (req.user.email) {
       emailService.sendSupportTicketCreatedAlert({
         to: req.user.email,
         customerName,
         ticketNumber,
-        subject: subject.trim(),
+        subject: String(subject).trim(),
         department,
         priority
       }).catch(err => console.error('[Customer Email Confirmation Error]:', err));
     }
 
+    if (!emailResult.success) {
+      return res.status(502).json({
+        success: false,
+        status: 'EMAIL_DISPATCH_FAILED',
+        message: `Ticket ${ticketNumber} was created, but email delivery failed.`,
+        data: { ticketId, ticketNumber, emailResult }
+      });
+    }
+
     return res.status(200).json({
       success: true,
       status: 'DISPATCHED',
-      message: emailResult.simulated 
+      message: emailResult.simulated
         ? `Support inquiry registered under ${ticketNumber}. Your inquiry has been routed to executive administration.`
         : `Support email successfully dispatched via Resend to Executive Administration. Docket: ${ticketNumber}`,
       data: {
@@ -207,7 +214,7 @@ async function sendSupportEmailToAdmin(req, res) {
       }
     });
   } catch (err) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     console.error('Error in sendSupportEmailToAdmin:', err);
     return res.status(500).json({
       success: false,
@@ -224,14 +231,15 @@ async function listUserTickets(req, res) {
     const userId = req.user.id;
 
     const [tickets] = await pool.execute(
-      `SELECT t.*, 
+      `SELECT t.*,
               (SELECT message FROM support_messages WHERE ticket_id = t.id ORDER BY created_at DESC LIMIT 1) as latest_message,
               (SELECT created_at FROM support_messages WHERE ticket_id = t.id ORDER BY created_at DESC LIMIT 1) as latest_message_time,
               (SELECT COUNT(*) FROM support_messages WHERE ticket_id = t.id) as message_count,
               (SELECT COUNT(*) FROM support_messages WHERE ticket_id = t.id AND sender_role = 'ADMIN' AND is_read = FALSE) as unread_admin_replies
        FROM support_tickets t
        WHERE t.user_id = ?
-       ORDER BY t.updated_at DESC`,
+       ORDER BY t.updated_at DESC
+       LIMIT 100`,
       [userId]
     );
 
@@ -268,7 +276,6 @@ async function getTicketDetails(req, res) {
 
     const ticket = tickets[0];
 
-    // Mark admin messages as read if customer is viewing
     if (req.user.role !== 'ADMIN') {
       await pool.execute(
         `UPDATE support_messages SET is_read = TRUE WHERE ticket_id = ? AND sender_role = 'ADMIN'`,
@@ -276,7 +283,6 @@ async function getTicketDetails(req, res) {
       );
     }
 
-    // Retrieve all messages in thread
     const [messages] = await pool.execute(
       `SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY created_at ASC`,
       [ticketId]
@@ -300,20 +306,20 @@ async function getTicketDetails(req, res) {
 
 // POST /api/v1/support/tickets/:id/messages (User replies to ticket)
 async function sendTicketMessage(req, res) {
+  const conn = await pool.getConnection();
   try {
     const userId = req.user.id;
     const ticketId = req.params.id;
-    const { message } = req.body;
+    const { message } = req.body || {};
 
-    if (!message || !message.trim()) {
+    if (!message || !String(message).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Message body cannot be empty.'
       });
     }
 
-    // Verify ticket ownership
-    const [tickets] = await pool.execute(
+    const [tickets] = await conn.execute(
       `SELECT * FROM support_tickets WHERE id = ? AND user_id = ?`,
       [ticketId, userId]
     );
@@ -325,18 +331,21 @@ async function sendTicketMessage(req, res) {
       });
     }
 
+    await conn.beginTransaction();
+
     const messageId = uuidv4();
-    await pool.execute(
+    await conn.execute(
       `INSERT INTO support_messages (id, ticket_id, sender_id, sender_role, sender_name, message, is_read)
        VALUES (?, ?, ?, 'USER', ?, ?, FALSE)`,
-      [messageId, ticketId, userId, req.user.fullName || 'Client', message.trim()]
+      [messageId, ticketId, userId, req.user.fullName || 'Client', String(message).trim()]
     );
 
-    // Reopen ticket if it was resolved/awaiting
-    await pool.execute(
+    await conn.execute(
       `UPDATE support_tickets SET status = 'OPEN', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [ticketId]
     );
+
+    await conn.commit();
 
     return res.status(201).json({
       success: true,
@@ -346,16 +355,19 @@ async function sendTicketMessage(req, res) {
         ticket_id: ticketId,
         sender_role: 'USER',
         sender_name: req.user.fullName || 'Client',
-        message: message.trim(),
+        message: String(message).trim(),
         created_at: new Date().toISOString()
       }
     });
   } catch (err) {
+    await conn.rollback().catch(() => {});
     console.error('Error sending ticket message:', err);
     return res.status(500).json({
       success: false,
       message: 'Failed to send reply.'
     });
+  } finally {
+    conn.release();
   }
 }
 
@@ -365,10 +377,17 @@ async function closeTicket(req, res) {
     const userId = req.user.id;
     const ticketId = req.params.id;
 
-    await pool.execute(
+    const [result] = await pool.execute(
       `UPDATE support_tickets SET status = 'RESOLVED', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`,
       [ticketId, userId]
     );
+
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Support ticket not found.'
+      });
+    }
 
     return res.json({
       success: true,
@@ -384,21 +403,21 @@ async function closeTicket(req, res) {
 }
 
 // =============================================================================
-// 3. AI CHATBOT ASSISTANT ("VaultBot / Chatpot")
+// 3. AI CHATBOT ASSISTANT ("Obsidian AI Concierge")
 // =============================================================================
 async function chatbotQuery(req, res) {
   try {
-    const { query } = req.body;
+    const rawQuery = req.body?.query ?? req.body?.message;
     const user = req.user;
 
-    if (!query || !query.trim()) {
+    if (!rawQuery || typeof rawQuery !== 'string' || !rawQuery.trim()) {
       return res.status(400).json({
         success: false,
         message: 'Query cannot be empty.'
       });
     }
 
-    const response = await chatbotService.getChatbotResponse(user.id, query.trim());
+    const response = await chatbotService.getChatbotResponse(user.id, rawQuery.trim());
 
     return res.json({
       success: true,
@@ -419,25 +438,24 @@ async function chatbotQuery(req, res) {
   }
 }
 
-
 // =============================================================================
 // 4. ADMIN SUPPORT DESK & DIRECT REPLIES
 // =============================================================================
 
-// GET /api/v1/admin/support/tickets (Admin lists all user tickets)
+// GET /api/v1/admin/support/tickets (Admin lists all user tickets — no multi-account join duplication)
 async function listAdminTickets(req, res) {
   try {
     const { status, search } = req.query;
 
     let queryStr = `
-      SELECT t.*, 
+      SELECT t.*,
              CONCAT(u.first_name, ' ', u.last_name) as customer_name,
              u.email as customer_email,
              u.phone as customer_phone,
              u.kyc_status as customer_kyc_status,
-             a.account_number as customer_account_number,
-             a.available_balance as customer_balance,
-             a.currency as customer_currency,
+             (SELECT account_number FROM accounts WHERE user_id = u.id LIMIT 1) as customer_account_number,
+             (SELECT available_balance FROM accounts WHERE user_id = u.id LIMIT 1) as customer_balance,
+             (SELECT currency FROM accounts WHERE user_id = u.id LIMIT 1) as customer_currency,
              (SELECT message FROM support_messages WHERE ticket_id = t.id ORDER BY created_at DESC LIMIT 1) as latest_message,
              (SELECT created_at FROM support_messages WHERE ticket_id = t.id ORDER BY created_at DESC LIMIT 1) as latest_message_time,
              (SELECT sender_role FROM support_messages WHERE ticket_id = t.id ORDER BY created_at DESC LIMIT 1) as latest_sender_role,
@@ -445,7 +463,6 @@ async function listAdminTickets(req, res) {
              (SELECT COUNT(*) FROM support_messages WHERE ticket_id = t.id AND sender_role = 'USER' AND is_read = FALSE) as unread_user_messages
       FROM support_tickets t
       JOIN users u ON t.user_id = u.id
-      LEFT JOIN accounts a ON u.id = a.user_id
       WHERE 1=1
     `;
 
@@ -456,13 +473,13 @@ async function listAdminTickets(req, res) {
       params.push(status);
     }
 
-    if (search && search.trim()) {
-      queryStr += ` AND (t.ticket_number LIKE ? OR t.subject LIKE ? OR u.first_name LIKE ? OR u.last_name LIKE ? OR u.email LIKE ? OR a.account_number LIKE ?)`;
-      const kw = `%${search.trim()}%`;
-      params.push(kw, kw, kw, kw, kw, kw);
+    if (search && String(search).trim()) {
+      queryStr += ` AND (t.ticket_number LIKE ? OR t.subject LIKE ? OR u.first_name LIKE ? OR u.last_name LIKE ? OR u.email LIKE ?)`;
+      const kw = `%${String(search).trim()}%`;
+      params.push(kw, kw, kw, kw, kw);
     }
 
-    queryStr += ` ORDER BY unread_user_messages DESC, t.updated_at DESC`;
+    queryStr += ` ORDER BY unread_user_messages DESC, t.updated_at DESC LIMIT 100`;
 
     const [tickets] = await pool.execute(queryStr, params);
 
@@ -491,14 +508,14 @@ async function getAdminTicketDetails(req, res) {
               u.email as customer_email,
               u.phone as customer_phone,
               u.kyc_status as customer_kyc_status,
-              a.account_number as customer_account_number,
-              a.available_balance as customer_balance,
-              a.currency as customer_currency,
-              a.status as account_status
+              (SELECT account_number FROM accounts WHERE user_id = u.id LIMIT 1) as customer_account_number,
+              (SELECT available_balance FROM accounts WHERE user_id = u.id LIMIT 1) as customer_balance,
+              (SELECT currency FROM accounts WHERE user_id = u.id LIMIT 1) as customer_currency,
+              (SELECT status FROM accounts WHERE user_id = u.id LIMIT 1) as account_status
        FROM support_tickets t
        JOIN users u ON t.user_id = u.id
-       LEFT JOIN accounts a ON u.id = a.user_id
-       WHERE t.id = ?`,
+       WHERE t.id = ?
+       LIMIT 1`,
       [ticketId]
     );
 
@@ -511,13 +528,11 @@ async function getAdminTicketDetails(req, res) {
 
     const ticket = tickets[0];
 
-    // Mark user messages as read when viewed by admin
     await pool.execute(
       `UPDATE support_messages SET is_read = TRUE WHERE ticket_id = ? AND sender_role = 'USER'`,
       [ticketId]
     );
 
-    // Get thread messages
     const [messages] = await pool.execute(
       `SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY created_at ASC`,
       [ticketId]
@@ -539,22 +554,24 @@ async function getAdminTicketDetails(req, res) {
   }
 }
 
-// POST /api/v1/admin/support/tickets/:id/reply (Admin directly replies to user)
+// POST /api/v1/admin/support/tickets/:id/reply (Admin directly replies to user — atomic transaction)
 async function replyAdminTicket(req, res) {
+  const conn = await pool.getConnection();
   try {
     const ticketId = req.params.id;
     const adminUser = req.user;
-    const { message, status = 'IN_PROGRESS' } = req.body;
+    const { message, status = 'IN_PROGRESS' } = req.body || {};
 
-    if (!message || !message.trim()) {
+    if (!message || !String(message).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Reply message cannot be empty.'
       });
     }
 
-    // Verify ticket exists
-    const [tickets] = await pool.execute(
+    const safeStatus = VALID_TICKET_STATUSES.has(status) ? status : 'IN_PROGRESS';
+
+    const [tickets] = await conn.execute(
       `SELECT * FROM support_tickets WHERE id = ?`,
       [ticketId]
     );
@@ -566,20 +583,23 @@ async function replyAdminTicket(req, res) {
       });
     }
 
+    await conn.beginTransaction();
+
     const messageId = uuidv4();
     const adminName = adminUser.fullName || 'Obsidian Trust Bancorp Support Officer';
 
-    await pool.execute(
+    await conn.execute(
       `INSERT INTO support_messages (id, ticket_id, sender_id, sender_role, sender_name, message, is_read)
        VALUES (?, ?, ?, 'ADMIN', ?, ?, FALSE)`,
-      [messageId, ticketId, adminUser.id, adminName, message.trim()]
+      [messageId, ticketId, adminUser.id, adminName, String(message).trim()]
     );
 
-    // Update ticket status
-    await pool.execute(
+    await conn.execute(
       `UPDATE support_tickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-      [status, ticketId]
+      [safeStatus, ticketId]
     );
+
+    await conn.commit();
 
     // Asynchronously dispatch Resend email to client
     (async () => {
@@ -598,7 +618,7 @@ async function replyAdminTicket(req, res) {
             ticketNumber: ticketUsers[0].ticket_number,
             subject: ticketUsers[0].subject,
             officerName: adminName,
-            replyMessage: message.trim()
+            replyMessage: String(message).trim()
           });
         }
       } catch (e) {
@@ -614,16 +634,19 @@ async function replyAdminTicket(req, res) {
         ticket_id: ticketId,
         sender_role: 'ADMIN',
         sender_name: adminName,
-        message: message.trim(),
+        message: String(message).trim(),
         created_at: new Date().toISOString()
       }
     });
   } catch (err) {
+    await conn.rollback().catch(() => {});
     console.error('Error in replyAdminTicket:', err);
     return res.status(500).json({
       success: false,
       message: 'Failed to submit admin reply.'
     });
+  } finally {
+    conn.release();
   }
 }
 
@@ -631,20 +654,26 @@ async function replyAdminTicket(req, res) {
 async function updateAdminTicketStatus(req, res) {
   try {
     const ticketId = req.params.id;
-    const { status } = req.body;
+    const { status } = req.body || {};
 
-    const validStatuses = ['OPEN', 'IN_PROGRESS', 'AWAITING_USER', 'RESOLVED', 'CLOSED'];
-    if (!validStatuses.includes(status)) {
+    if (!VALID_TICKET_STATUSES.has(status)) {
       return res.status(400).json({
         success: false,
         message: 'Invalid status value.'
       });
     }
 
-    await pool.execute(
+    const [result] = await pool.execute(
       `UPDATE support_tickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [status, ticketId]
     );
+
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Support ticket not found.'
+      });
+    }
 
     return res.json({
       success: true,

@@ -1,12 +1,65 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const pool = require('../config/db');
 
+// Ephemeral dev fallback secrets (never static hardcoded strings; production requires env vars)
+const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString('hex');
+const EPHEMERAL_PREAUTH_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getJwtSecret() {
+  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_SECRET environment variable must be configured in production.');
+  }
+  return EPHEMERAL_JWT_SECRET;
+}
+
+function getPreAuthSecret() {
+  if (process.env.JWT_PREAUTH_SECRET) return process.env.JWT_PREAUTH_SECRET;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_PREAUTH_SECRET environment variable must be configured in production.');
+  }
+  return EPHEMERAL_PREAUTH_SECRET;
+}
+
+// Track consumed / locked pre-auth JTIs in memory (single-use + max 5 failed PIN attempts)
+const preAuthState = new Map();
+const MAX_PREAUTH_PIN_ATTEMPTS = 5;
+
+function consumePreAuthToken(jti) {
+  if (!jti) return;
+  preAuthState.set(jti, { consumed: true, attempts: MAX_PREAUTH_PIN_ATTEMPTS, expiresAt: Date.now() + 15 * 60 * 1000 });
+}
+
+function recordPreAuthFailure(jti) {
+  if (!jti) return 1;
+  const entry = preAuthState.get(jti) || { consumed: false, attempts: 0, expiresAt: Date.now() + 15 * 60 * 1000 };
+  entry.attempts += 1;
+  if (entry.attempts >= MAX_PREAUTH_PIN_ATTEMPTS) {
+    entry.consumed = true;
+  }
+  preAuthState.set(jti, entry);
+  return entry.attempts;
+}
+
+function isPreAuthInvalidated(jti) {
+  if (!jti) return false;
+  const entry = preAuthState.get(jti);
+  if (!entry) return false;
+  if (entry.expiresAt <= Date.now()) {
+    preAuthState.delete(jti);
+    return false;
+  }
+  return entry.consumed || entry.attempts >= MAX_PREAUTH_PIN_ATTEMPTS;
+}
+
 function getClientIp(req) {
   const forwarded = req.headers['x-forwarded-for'];
-  if (forwarded) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req.socket?.remoteAddress || req.ip || '127.0.0.1';
+  const raw = forwarded
+    ? String(forwarded).split(',')[0].trim()
+    : (req.socket?.remoteAddress || req.ip || '127.0.0.1');
+  // Sanitize and enforce VARCHAR(45) max length for audit_logs & users.last_login_ip
+  return raw.replace(/[^a-fA-F0-9.:]/g, '').slice(0, 45) || '127.0.0.1';
 }
 
 // Stage 2 & Protected Routes: Verify full session JWT
@@ -22,18 +75,32 @@ async function verifyAuth(req, res, next) {
     }
 
     const token = authHeader.split(' ')[1];
-    const decoded = jwt.verify(
-      token, 
-      process.env.JWT_SECRET || 'otb_plc_prod_jwt_secret_key_obsidian_trust_bank_2026_super_secure'
-    );
+    const decoded = jwt.verify(token, getJwtSecret());
+
+    // Reject pre-auth tokens if accidentally signed with the same secret
+    if (decoded.tokenType && decoded.tokenType !== 'session') {
+      return res.status(401).json({
+        success: false,
+        status: 'INVALID_TOKEN',
+        message: 'Invalid session token type.'
+      });
+    }
 
     // Fetch user and primary account (LEFT JOIN allows Admin users without direct customer accounts)
     const [users] = await pool.execute(
-      `SELECT u.id, u.role, u.first_name, u.last_name, u.email, u.phone, u.status, 
+      `SELECT u.id, u.role, u.first_name, u.last_name, u.email, u.phone, u.status,
+              u.kyc_status, u.kyc_document_type,
               u.last_login_at, u.last_login_ip, u.kyc_photo_url,
               u.address, u.city, u.state, u.zip_code, u.country, u.date_of_birth, u.gender, u.created_at,
-              a.id AS account_id, a.account_number, a.account_type, a.currency, 
-              a.available_balance, a.ledger_balance, a.status AS account_status
+              a.id AS account_id, a.account_number, a.account_type, a.currency,
+              a.available_balance, a.ledger_balance,
+              COALESCE(a.savings_balance, 0) AS savings_balance,
+              COALESCE(a.bonus_balance, 0) AS bonus_balance,
+              COALESCE(a.investment_earnings, 0) AS investment_earnings,
+              COALESCE(a.cot_required, 0) AS cot_required,
+              COALESCE(a.tax_required, 0) AS tax_required,
+              COALESCE(a.imf_required, 0) AS imf_required,
+              a.status AS account_status
        FROM users u
        LEFT JOIN accounts a ON a.user_id = u.id
        WHERE u.id = ? LIMIT 1`,
@@ -62,6 +129,8 @@ async function verifyAuth(req, res, next) {
       id: user.id,
       role: user.role || 'CUSTOMER',
       status: user.status,
+      kycStatus: user.kyc_status || 'PENDING',
+      kycDocumentType: user.kyc_document_type || 'Passport',
       impersonated: !!decoded.impersonated,
       adminId: decoded.adminId || null,
       firstName: user.first_name,
@@ -73,7 +142,7 @@ async function verifyAuth(req, res, next) {
       city: user.city,
       state: user.state,
       zipCode: user.zip_code,
-      country: user.country || 'United States',
+      country: user.country || 'United Kingdom',
       dateOfBirth: user.date_of_birth,
       gender: user.gender,
       createdAt: user.created_at,
@@ -86,8 +155,14 @@ async function verifyAuth(req, res, next) {
         accountNumber: user.account_number,
         accountType: user.account_type,
         currency: user.currency,
-        availableBalance: user.available_balance,
-        ledgerBalance: user.ledger_balance,
+        availableBalance: parseFloat(user.available_balance || 0).toFixed(2),
+        ledgerBalance: parseFloat(user.ledger_balance || 0).toFixed(2),
+        savingsBalance: parseFloat(user.savings_balance || 0).toFixed(2),
+        bonusBalance: parseFloat(user.bonus_balance || 0).toFixed(2),
+        investmentEarnings: parseFloat(user.investment_earnings || 0).toFixed(2),
+        cotRequired: !!user.cot_required,
+        taxRequired: !!user.tax_required,
+        imfRequired: !!user.imf_required,
         status: user.account_status
       } : null
     };
@@ -124,10 +199,23 @@ async function verifyPreAuth(req, res, next) {
       });
     }
 
-    const decoded = jwt.verify(
-      preAuthToken, 
-      process.env.JWT_PREAUTH_SECRET || 'otb_plc_stage1_preauth_token_key_2026_temporary'
-    );
+    const decoded = jwt.verify(preAuthToken, getPreAuthSecret());
+
+    if (decoded.tokenType && decoded.tokenType !== 'preauth') {
+      return res.status(401).json({
+        success: false,
+        status: 'PREAUTH_EXPIRED',
+        message: 'Invalid pre-authentication token.'
+      });
+    }
+
+    if (decoded.jti && isPreAuthInvalidated(decoded.jti)) {
+      return res.status(401).json({
+        success: false,
+        status: 'PREAUTH_EXPIRED',
+        message: 'Authentication session expired or exceeded PIN attempts. Please log in again.'
+      });
+    }
 
     const [users] = await pool.execute(
       `SELECT id, role, first_name, last_name, email, pin_hash, status 
@@ -152,6 +240,7 @@ async function verifyPreAuth(req, res, next) {
     }
 
     req.preAuthUser = users[0];
+    req.preAuthJti = decoded.jti || null;
     req.clientIp = getClientIp(req);
     next();
   } catch (err) {
@@ -214,5 +303,9 @@ module.exports = {
   verifyPreAuth,
   requireActiveAccount,
   verifyAdmin,
-  getClientIp
+  getClientIp,
+  getJwtSecret,
+  getPreAuthSecret,
+  consumePreAuthToken,
+  recordPreAuthFailure
 };
